@@ -9,7 +9,8 @@ from conftest import A as ALT, AREA_H, BANDA, FPS, L, N, codifica, decodifica, d
 
 from fannyfilms.ff import ErroreFilm, ffprobe_json
 from fannyfilms.film import Film, Riquadro, tempi_dai_pacchetti
-from fannyfilms.montaggio import Toppa
+from fannyfilms.formati import FORMATI, tracce
+from fannyfilms.montaggio import Toppa, contenitore_ok, controlla_contenitore, distacco_audio, riordina
 from fannyfilms.veloce import NonPossibile, inserisci_veloce, trova_tratti, verifica_veloce
 
 R = Riquadro(L, AREA_H, 0, BANDA)
@@ -113,3 +114,41 @@ def test_si_puo_saltare_da_un_punto_all_altro(tmp_path, codec, extra):
     for da, a in ((70, 200), (70, 10), (200, 70), (10, 70)):
         attesi = salta_e_leggi(film.percorso, da, a)
         assert salta_e_leggi(nuovo.percorso, da, a) == [1023 - n if 60 <= n <= 83 else n for n in attesi], (da, a)
+
+
+def film_con_un_solo_sottotitolo(cartella, frame=960):
+    codifica(cartella / "v.mkv", (np.pad(disegna(k), ((BANDA, BANDA), (0, 0), (0, 0))).tobytes() for k in range(frame)), L, ALT,
+             FPS, "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset",
+             "veryfast", "-g", "48")
+    (cartella / "s.srt").write_text("1\n00:00:38,000 --> 00:00:39,000\nUnico\n")
+    subprocess.run(["ffmpeg", "-v", "error", "-i", cartella / "v.mkv", "-f", "lavfi", "-t", "40", "-i", "sine=440:r=48000",
+                    "-i", cartella / "s.srt", "-map", "0", "-map", "1", "-map", "2", "-c:v", "copy", "-c:a", "ac3", "-c:s", "srt",
+                    cartella / "f.mkv"], check=True)
+    return Film.apri(cartella / "f.mkv", cartella)
+
+
+@pytest.mark.parametrize("a, b", [(30, 40), (100, 430)], ids=["breve", "lunga"])
+def test_audio_accanto_alle_immagini(tmp_path, a, b):
+    """Con sottotitoli molto radi l'audio finiva tutto in testa al file: c'era, ma i lettori restavano muti."""
+    film = film_con_un_solo_sottotitolo(tmp_path)
+    assert distacco_audio(film) < 1
+    _, esito, nuovo = prova(film, [toppa(tmp_path, a, b)], tmp_path)
+    assert distacco_audio(nuovo) < 1 and esito["audio_vicino"]
+
+
+@pytest.mark.parametrize("formato", ["mkv", "mp4"])
+def test_audio_lontano_scoperto_e_riordinato(tmp_path, formato):
+    """Prendendo video e audio da due file diversi si ricrea il difetto."""
+    film, file = film_con_un_solo_sottotitolo(tmp_path), tmp_path / f"n.{formato}"
+    sottotitoli = ["-c:s", "mov_text", "-video_track_timescale", "24000"] if formato == "mp4" else []
+    subprocess.run(["ffmpeg", "-v", "error", "-copyts", "-i", film.percorso, "-i", tmp_path / "v.mkv", "-map", "1:v", "-map",
+                    "0:a", "-map", "0:s", "-c", "copy", *sottotitoli,
+                    file], check=True)
+    apri = lambda: Film.apri(file, tmp_path, tempi=tempi_dai_pacchetti(file))  # noqa: E731
+    voci = tracce(film, FORMATI[formato])[0]
+    prima = controlla_contenitore(film, apri(), voci)
+    assert prima["distacco_audio_s"] > 20 and not prima["audio_vicino"] and not contenitore_ok(prima)
+    assert riordina(film, apri(), FORMATI[formato])
+    dopo = controlla_contenitore(film, apri(), voci)
+    assert dopo["distacco_audio_s"] < 1 and contenitore_ok(dopo), dopo
+    assert not riordina(film, apri(), FORMATI[formato]) and not list(tmp_path.glob("*.ordinato*"))

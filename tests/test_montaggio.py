@@ -1,10 +1,13 @@
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 from conftest import A as ALT, AREA_H, BANDA, L, N, codifica, decodifica, disegna, leggi
 
-from fannyfilms.ff import ErroreFilm
+from fannyfilms.ff import ErroreFilm, Seguito, ffmpeg
 from fannyfilms.film import PRECISO, Film, Riquadro, ritaglia
-from fannyfilms.montaggio import adatta, confronto, inserisci, misura, verifica
+from fannyfilms.montaggio import Toppa, adatta, confronto, inserisci, misura, verifica
 
 R = Riquadro(L, AREA_H, 0, BANDA)
 BASE = 500  # i frame "generati" sono numerati da 500: si distinguono da quelli del film
@@ -100,3 +103,66 @@ def test_colori_non_dichiarati(film, tmp_path, w, h, matrice):
 def test_confronto(film, tmp_path):
     m = misura(confronto(film, film.percorso, 60, 90, tmp_path / "c.mp4"))
     assert m["larghezza"] == 1920 and m["audio"] and abs(m["frame"] - (31 + 96)) <= 2
+
+
+MISURA = """
+import resource, sys
+from pathlib import Path
+from fannyfilms.film import Film, Riquadro
+from fannyfilms.formati import trova_formato
+from fannyfilms.montaggio import Toppa, inserisci
+film, toppa, uscita, formato = Film.apri(Path(sys.argv[1]), Path(sys.argv[2])), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]
+toppe = [Toppa(a, a + 119, toppa, Riquadro(1280, 720, 0, 0)) for a in map(int, sys.argv[6:])]
+inserisci(film, toppe, uscita, formato=trova_formato(formato))
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * (1 if sys.platform == "darwin" else 1024) / 1e6)
+"""
+
+
+@pytest.mark.parametrize("formato", ["h264", "mkv"])
+def test_sottotitoli_radi_non_riempiono_la_memoria(tmp_path, formato):
+    """ffmpeg legge gli ingressi seguendo la traccia rimasta più indietro: se è un sottotitolo che non arriva mai, le
+    sostituzioni restano ferme mentre il film si accumula in memoria, fino a farsi chiudere da macOS."""
+    (tmp_path / "s.srt").write_text("1\n00:00:00,500 --> 00:00:01,000\nL'unico\n")
+    film, toppa = tmp_path / "film.mkv", tmp_path / "toppa.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=1280x720:r=24:d=50", "-f", "lavfi",
+                    "-i", "sine=r=48000:d=50", "-i", tmp_path / "s.srt", "-map", "0", "-map", "1", "-map", "2",
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "ac3", film], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=white:s=1280x720:r=24", "-frames:v", "120",
+                    "-pix_fmt", "yuv420p", "-c:v", "ffv1", toppa], check=True)
+
+    def memoria(*dove):
+        uscita = tmp_path / f"{len(dove)}{'.mkv' if formato == 'mkv' else '.mp4'}"
+        p = subprocess.run([sys.executable, "-c", MISURA, film, tmp_path / "cache", toppa, uscita, formato, *map(str, dove)],
+                           check=True, capture_output=True, text=True)
+        return uscita, float(p.stdout)
+
+    dove = [100, 400, 1000]
+    (_, senza), (uscita, con) = memoria(), memoria(*dove)
+    assert con < senza + 400  # tutto il film decodificato peserebbe circa 1.600 MB
+    grezzo = subprocess.run(["ffmpeg", "-v", "error", "-i", uscita, "-map", "0:V:0", "-vf", "scale=2:2,format=gray", "-f",
+                             "rawvideo", "-"], check=True, capture_output=True).stdout
+    chiari = np.flatnonzero(np.frombuffer(grezzo, np.uint8).reshape(-1, 4).mean(axis=1) > 128)
+    assert chiari.tolist() == [n for a in dove for n in range(a, a + 120)]
+
+
+def test_percorsi_con_segni_speciali(mkv_semplice, tmp_path):
+    """Il percorso delle sostituzioni finisce dentro i filtri di ffmpeg, dove molti segni hanno un significato."""
+    cartella = tmp_path / "l'uno: due, [tre]; 50% \\x=y"
+    cartella.mkdir()
+    film = Film.apri(mkv_semplice, tmp_path / "cache")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=white:s={L}x{ALT}:r=24", "-frames:v", "10",
+                    "-pix_fmt", "yuv420p", "-c:v", "ffv1", cartella / "toppa.mkv"], check=True)
+    nuovo = inserisci(film, [Toppa(50, 59, cartella / "toppa.mkv", Riquadro(L, ALT, 0, 0))], cartella / "nuovo.mkv")
+    chiari = [n for n, f in enumerate(decodifica(nuovo, L, ALT)) if f.mean() > 230]
+    assert chiari == list(range(50, 60))
+
+
+@pytest.mark.parametrize("segnale, atteso", [("KILL", "memoria del computer è esaurita"), ("SEGV", "segnale 11")])
+def test_ffmpeg_chiuso_di_forza(tmp_path, monkeypatch, segnale, atteso):
+    finto = tmp_path / "ffmpeg"
+    finto.write_text(f"#!/bin/sh\nkill -{segnale} $$\n")
+    finto.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    for lancia in (lambda: ffmpeg("-version"), lambda: Seguito().ffmpeg("-version", frame=1)):
+        with pytest.raises(ErroreFilm, match=atteso):
+            lancia()

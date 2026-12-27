@@ -28,7 +28,8 @@ from starlette.staticfiles import StaticFiles
 from .ff import ErroreFilm, ffmpeg
 from .film import PRECISO, Film
 from . import lavori
-from .formati import FORMATI, peso_stimato, tracce
+from .fonico import ESTENSIONI_AUDIO, Fonico
+from .formati import FORMATI, FORMATI_AUDIO, peso_stimato, tracce
 from .importa import ESTENSIONI, Importazione, impronta
 from .montatore import Montatore
 from .officina import Officina
@@ -45,7 +46,8 @@ class Archivio:
         self.blocco = threading.Lock()
         self.ffmpeg_insieme = threading.Semaphore(6)
         self.officina = Officina(self.lavoro, lambda p: Film.apri(p, self.lavoro / "cache"), api)
-        self.montatore = Montatore(self.lavoro, self.officina)
+        self.fonico = Fonico(self.lavoro)
+        self.montatore = Montatore(self.lavoro, self.officina, self.fonico)
 
     def indice(self, id: str, raccolta="film") -> dict:
         file = self.lavoro / raccolta / id / "indice.json"
@@ -179,7 +181,7 @@ class Archivio:
 
 def crea_app(radice: Path, api=None) -> Starlette:
     archivio = Archivio(Path(radice).resolve(), api)
-    officina, montatore = archivio.officina, archivio.montatore
+    officina, montatore, fonico = archivio.officina, archivio.montatore, archivio.fonico
 
     async def elenco(_):
         return JSONResponse(await run_in_threadpool(archivio.elenco))
@@ -212,6 +214,9 @@ def crea_app(radice: Path, api=None) -> Starlette:
     async def film(r: Request):
         d = archivio.indice(r.path_params["id"])
         d["originale_presente"] = Path(d["percorso"]).is_file()
+        if "audio" not in d:  # importato con una versione che non lo scriveva
+            d["audio"] = d["originale_presente"] and await run_in_threadpool(
+                lambda: any(t[0] == "audio" for t in archivio.film(d["id"]).tracce))
         return JSONResponse(d)
 
     def copia(raccolta: str):
@@ -257,6 +262,63 @@ def crea_app(radice: Path, api=None) -> Starlette:
             if not preso:
                 shutil.rmtree(arrivo, ignore_errors=True)
         return JSONResponse({"id": [i.id]})
+
+    # --- audio ---
+
+    async def audio(r: Request):
+        id = r.path_params["id"]
+        if r.method == "GET":
+            return JSONResponse(await run_in_threadpool(lambda: fonico.descrivi(id, archivio.film(id))))
+        _stesso_sito(r)
+        dati = await r.json()
+        return JSONResponse(await run_in_threadpool(lambda: fonico.agisci(id, archivio.film(id), dati)))
+
+    async def ascolto(r: Request):
+        id, da, a = r.path_params["id"], float(r.query_params["da"]), float(r.query_params["a"])
+        dati = await run_in_threadpool(lambda: fonico.ascolto(id, archivio.film(id), da, a))
+        return Response(dati, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+    async def onda(r: Request):
+        """Senza intervallo, quella del film originale; con un intervallo, quella con le modifiche."""
+        id, q = r.path_params["id"], r.query_params
+        if "da" in q:
+            da, a = int(q["da"]), int(q["a"])
+            dati = await run_in_threadpool(lambda: fonico.onda_modificata(id, archivio.film(id), da, a))
+            return Response(dati, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
+        dati = await run_in_threadpool(lambda: fonico.onda(id, archivio.film(id)))
+        return Response(dati, media_type="application/octet-stream", headers=PER_SEMPRE)
+
+    async def suoni(r: Request):
+        if r.method == "GET":
+            return JSONResponse(await run_in_threadpool(fonico.suoni))
+        _stesso_sito(r)
+        percorsi = [Path(str(p)) for p in (await r.json())["percorsi"]]
+        return JSONResponse(await run_in_threadpool(lambda: [fonico.importa(p) for p in percorsi]))
+
+    async def carica_suono(r: Request):
+        """Un file trascinato nella pagina."""
+        _stesso_sito(r)
+        nome = Path(r.query_params["nome"]).name
+        if Path(nome).suffix.lower() not in ESTENSIONI_AUDIO:
+            raise ErroreFilm(f"«{nome}» non sembra un suono.")
+        arrivo = archivio.lavoro / "arrivi" / uuid.uuid4().hex
+        arrivo.mkdir(parents=True)
+        try:
+            file = arrivo / f"suono{Path(nome).suffix.lower()}"
+            with file.open("wb") as f:
+                async for pezzo in r.stream():
+                    await run_in_threadpool(f.write, pezzo)
+            return JSONResponse([await run_in_threadpool(fonico.importa, file, Path(nome).stem)])
+        finally:
+            shutil.rmtree(arrivo, ignore_errors=True)
+
+    async def togli_suono(r: Request):
+        _stesso_sito(r)
+        await run_in_threadpool(fonico.togli_suono, r.path_params["id"])
+        return JSONResponse({})
+
+    async def file_suono(r: Request):
+        return FileResponse(await run_in_threadpool(fonico.file_suono, r.path_params["id"]), headers=PER_SEMPRE)
 
     async def togli_spezzone(r: Request):
         _stesso_sito(r)
@@ -327,7 +389,9 @@ def crea_app(radice: Path, api=None) -> Starlette:
         """I formati per questo film: quanto peserà il file e che cosa non ci entra."""
         def leggi():
             film = archivio.film(r.path_params["id"])
-            return {"cartella": str(montatore.esportati), "mkv": film.percorso.suffix.lower() == ".mkv", "formati": [
+            return {"cartella": str(montatore.esportati), "spezzoni": True, "mkv": film.percorso.suffix.lower() == ".mkv", "audio": [
+                {"nome": f.nome, "etichetta": f.etichetta, "estensione": f.estensione, "descrizione": f.descrizione,
+                 "escluse": []} for f in FORMATI_AUDIO.values()], "formati": [
                 {"nome": f.nome, "etichetta": f.etichetta, "estensione": f.estensione, "descrizione": f.descrizione,
                  "ricodifica": f.ricodifica, "peso": peso_stimato(film, f),
                  "escluse": sorted(set(tracce(film, f)[1]))} for f in FORMATI.values()]}
@@ -338,7 +402,7 @@ def crea_app(radice: Path, api=None) -> Starlette:
         dati, id = await r.json(), r.path_params["id"]
         e = await run_in_threadpool(lambda: montatore.esporta(
             id, archivio.film(id), str(dati["nome"]).strip(), str(dati.get("formato", "mkv")), dati.get("cartella"),
-            bool(dati.get("completa"))))
+            bool(dati.get("completa")), dati.get("versione") and str(dati["versione"]), dati.get("audio")))
         return JSONResponse(e.descrivi())
 
     async def ferma_esportazione(r: Request):
@@ -400,6 +464,13 @@ def crea_app(radice: Path, api=None) -> Starlette:
             Route("/api/film/{id}/esporta/mostra", mostra, methods=["POST"]),
             Route("/api/film/{id}/formati", formati),
             Route("/api/film/{id}/spezzone", usa_spezzone, methods=["POST"]),
+            Route("/api/film/{id}/audio", audio, methods=["GET", "POST"]),
+            Route("/api/film/{id}/audio/ascolto.wav", ascolto),
+            Route("/api/film/{id}/audio/onda", onda),
+            Route("/api/suoni", suoni, methods=["GET", "POST"]),
+            Route("/api/suoni/carica", carica_suono, methods=["POST"]),
+            Route("/api/suoni/{id}", togli_suono, methods=["DELETE"]),
+            Route("/api/suoni/{id}/suono.flac", file_suono),
             Route("/api/spezzoni", spezzoni, methods=["GET", "POST"]),
             Route("/api/spezzoni/carica", carica_spezzone, methods=["POST"]),
             Route("/api/spezzoni/{id}", togli_spezzone, methods=["DELETE"]),
@@ -431,7 +502,8 @@ def _stesso_sito(r: Request):
 FINESTRE = {
     "film": 'choose file with prompt "Scegli il film da importare"',
     "spezzoni": 'choose file with prompt "Scegli uno o più video da usare nel film" with multiple selections allowed',
-    "cartella": 'choose folder with prompt "Dove salvo il film?"',
+    "suoni": 'choose file with prompt "Scegli uno o più suoni da usare nel film" with multiple selections allowed',
+    "cartella": 'choose folder with prompt "Dove salvo il file?"',
 }
 
 

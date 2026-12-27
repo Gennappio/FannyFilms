@@ -1,10 +1,13 @@
 """Adatta la clip generata al film, la reinserisce e controlla che il resto sia intatto."""
 
+import re
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
+import av
 import numpy as np
 from PIL import Image
 
@@ -12,6 +15,7 @@ from .ff import ErroreFilm, Seguito, ffmpeg, ffprobe_json
 from .film import PRECISO, Film, Riquadro, frequenza, matrice_colore
 from .formati import MKV, Formato, Voce, codifica, mappa, passo_esatto, tracce
 
+DISTACCO_MASSIMO, DISTACCO_CON_INDICE = 1.5, 15.0  # secondi; vedi distacco_audio
 SOVRAPPOSIZIONE = {"yuv420p": "yuv420", "yuv420p10le": "yuv420p10", "yuv422p": "yuv422", "yuv422p10le": "yuv422p10"}
 
 
@@ -130,19 +134,30 @@ def controlla_toppe(film: Film, toppe: list[Toppa]):
         raise ErroreFilm("Due sostituzioni si sovrappongono.")
 
 
-def filtri_toppe(film: Film, toppe: list[Toppa], salto=0.0) -> tuple[list, list[str], str]:
-    """Ingressi e filtri che sovrappongono le toppe al film, aperto a partire dal secondo 'salto'."""
-    ingressi, filtri, base = [], [], "[0:V:0]"
+def filtri_toppe(film: Film, toppe: list[Toppa], salto=0.0) -> tuple[list[str], str]:
+    """I filtri che sovrappongono le toppe al film, aperto a partire dal secondo 'salto'.
+
+    Le toppe le apre il filtro 'movie', non '-i': tra gli ingressi ffmpeg dà la precedenza a quello della traccia
+    rimasta più indietro. Con sottotitoli radi è sempre il film: la toppa non verrebbe mai letta, e i frame del film
+    si accumulerebbero in attesa fino a esaurire la memoria."""
+    filtri, base = [], "[0:V:0]"
     for i, t in enumerate(sorted(toppe, key=lambda t: t.a), 1):
-        ingressi += ["-i", t.file]
         # Anticipo di mezzo frame: assorbe gli arrotondamenti al millesimo dell'MKV. Il frame di coda
         # serve perché overlay smette all'istante dell'ultimo frame, che altrimenti resterebbe originale.
-        partenza = film.tempi[t.a] - film.inizio_contenitore - salto - 0.5 / float(film.fps)
-        filtri.append(f"[{i}:v]tpad=stop_mode=clone:stop=1,settb=1/1000000,setpts=PTS{partenza:+.6f}/TB[t{i}]")
+        # Gli istanti si contano dai frame: quelli del file aperto da 'movie' metterebbero la coda troppo presto.
+        partenza, passo = film.tempi[t.a] - film.inizio_contenitore - salto - 0.5 / float(film.fps), 1 / film.fps
+        filtri.append(f"movie={_nel_filtro(t.file)}:dec_threads=4,tpad=stop_mode=clone:stop=1,settb=1/1000000,"
+                      f"setpts=(N*{passo.numerator}/{passo.denominator}{partenza:+.6f})/TB[t{i}]")
         filtri.append(f"{base}[t{i}]overlay={t.riquadro.x}:{t.riquadro.y}:format={SOVRAPPOSIZIONE[film.pix_fmt]}:"
                       f"eof_action=pass:repeatlast=0[v{i}]")
         base = f"[v{i}]"
-    return ingressi, filtri, base
+    return filtri, base
+
+
+def _nel_filtro(file: Path) -> str:
+    """Un percorso come valore di un'opzione di un filtro: va protetto due volte, per l'opzione e per l'elenco."""
+    valore = re.sub(r"([\\':])", r"\\\1", str(file))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", valore)
 
 
 def codifica_video(film: Film, traccia: int, gop_chiusi=False) -> list:
@@ -169,7 +184,7 @@ def inserisci(film: Film, toppe: list[Toppa], uscita: Path, seguito: Seguito | N
     """Ricodifica tutto il video con le toppe sovrapposte; le altre tracce sono copiate, se il formato le accetta."""
     controlla_toppe(film, toppe)
     voci = tracce(film, formato)[0]
-    ingressi, filtri, video = filtri_toppe(film, toppe)
+    filtri, video = filtri_toppe(film, toppe)
     k, tempi = _posto_video(voci), ["-enc_time_base:v", "demux"]
     if formato is not MKV and passo_esatto(film):
         # Istanti esatti invece che al millesimo: i programmi di montaggio vogliono una frequenza costante.
@@ -179,7 +194,7 @@ def inserisci(film: Film, toppe: list[Toppa], uscita: Path, seguito: Seguito | N
         filtri.append(f"{video}settb=1/{num},setpts=round((PTS-STARTPTS)/{den})*{den}+{inizio}[esatti]")
         video, tempi = "[esatti]", ["-enc_time_base:v", "filter", "-video_track_timescale", num]
     (seguito or Seguito()).ffmpeg(
-        "-i", film.percorso, *ingressi, *(["-filter_complex", ";".join(filtri)] if filtri else []),
+        "-i", film.percorso, *(["-filter_complex", ";".join(filtri)] if filtri else []),
         *mappa(voci, video if filtri else "0:V:0"), *(codifica(formato, k) or codifica_video(film, k)),
         *etichette_uscita(film), f"-fps_mode:{k}", "passthrough", *tempi, *_chiusura(formato), uscita,
         frame=len(film.tempi), a=fino_a)
@@ -191,11 +206,14 @@ def _chiusura(formato: Formato) -> list:
     return [] if formato is MKV else ["-tag:s", "tx3g", "-movflags", "+faststart"]
 
 
-def accorpa(film: Film, video: Path, uscita: Path, seguito: Seguito, da: float, a: float):
-    """Il film originale con un'altra traccia video già compressa, senza ricodificare nulla."""
+def accorpa(film: Film, base: Path, comprese: list[int], uscita: Path, seguito: Seguito, da: float, a: float):
+    """Completa 'base' (il video nuovo, poi le tracce 'comprese' del film) con titoli, capitoli, allegati e quello che
+    va convertito. Video e audio devono stare già insieme in 'base': presi da due file diversi, ffmpeg può scriverli
+    a grande distanza l'uno dall'altro, e i lettori restano senza audio."""
     voci = tracce(film)[0]
     # -copyts: altrimenti ogni ingresso verrebbe riportato a zero per conto suo, sfasando video e audio.
-    seguito.ffmpeg("-copyts", "-i", film.percorso, "-i", video, *mappa(voci, "1:v:0"),
+    seguito.ffmpeg("-copyts", "-i", film.percorso, "-i", base,
+                   *mappa(voci, "1:0", {i: f"1:{k}" for k, i in enumerate(comprese, 1)}),
                    f"-disposition:{_posto_video(voci)}", "default", uscita, frame=len(film.tempi), da=da, a=a)
 
 
@@ -217,9 +235,109 @@ def cambia_contenitore(film: Film, uscita: Path, formato: Formato, seguito: Segu
     return voci
 
 
-def verifica_contenitore(film: Film, nuovo: Film, voci: list[Voce]) -> dict:
+def ritaglio(film: Film, toppa: Toppa, uscita: Path, formato: Formato, seguito: Seguito | None = None,
+             suoni: dict[int, Path] | None = None) -> list[Voce]:
+    """Solo il pezzo sostituito, come si vede nel film e con l'audio del film. Senza sottotitoli né capitoli.
+    suoni: per le tracce con l'audio modificato in quel punto, il file che lo contiene."""
+    suoni = suoni or {}
+    voci = [_da_comprimere(v, film) if v.i in suoni and v.copiata else v
+            for v in tracce(film, formato)[0] if v.i == film.indice_video or v.tipo == "audio"]
+    n, k, partenza = film.controlla_intervallo(toppa.a, toppa.b), _posto_video(voci), film.seek(toppa.a)
+    num, den = film.fps.as_integer_ratio()
+    filtri, video = filtri_toppe(film, [toppa], partenza)
+    # Con -frames:v ffmpeg chiuderebbe anche l'audio insieme all'ultimo frame, un po' prima della fine.
+    filtri.append(f"{video}trim=end_frame={n},settb=1/{num},setpts=N*{den}[v]")
+    args = ["-ss", f"{partenza:.6f}", "-i", film.percorso]
+    if len(voci) > 1:  # aperto una seconda volta: l'audio parte dall'istante esatto del primo frame
+        args += ["-ss", f"{film.tempi[toppa.a] - film.inizio_contenitore:.6f}", "-i", film.percorso]
+    altrove = {v.i: f"1:{v.i}" for v in voci}
+    for j, (i, file) in enumerate(suoni.items(), 2):
+        args += ["-i", file]
+        altrove[i] = f"{j}:0"
+    args += ["-filter_complex", ";".join(filtri), *mappa(voci, "[v]", altrove)]
+    args += ["-map_metadata", -1, "-map_chapters", -1, "-copypriorss", 0]
+    for j, v in enumerate(voci):  # degli altri dati, come la durata, quelli del film qui sarebbero sbagliati
+        args += [f"-map_metadata:s:{j}", -1]
+        if (lingua := film.tracce[v.i][2]) != "-":
+            args += [f"-metadata:s:{j}", f"language={lingua}"]
+    if formato.nome == "mp4" and film.codec == "hevc":
+        args += [f"-tag:{k}", "hvc1"]
+    (seguito or Seguito()).ffmpeg(
+        *args, *(codifica(formato, k) or codifica_video(film, k)), *etichette_uscita(film), "-t",
+        f"{n / float(film.fps):.6f}", f"-fps_mode:{k}", "passthrough", "-enc_time_base:v", "filter",
+        *([] if formato is MKV else ["-video_track_timescale", num]), *_chiusura(formato), uscita, frame=n, a=0.9)
+    return voci
+
+
+def _da_comprimere(v: Voce, film: Film) -> Voce:
+    """Una traccia che di solito si copia, ma questa volta ha un audio nuovo: nello stesso formato, se si può."""
+    codec, canali = film.tracce[v.i][1], film.tracce[v.i][3]
+    if codec in ("ac3", "eac3", "aac") and canali <= 6:
+        return Voce(v.i, v.tipo, (codec, f"{ {1: 128, 2: 256}.get(canali, 640)}k"))
+    if codec == "mp3":
+        return Voce(v.i, v.tipo, ("libmp3lame", "320k"))
+    return Voce(v.i, v.tipo, (codec if codec.startswith("pcm_") or codec in ("flac", "alac") else "flac",))
+
+
+def verifica_ritaglio(film: Film, nuovo: Film, toppa: Toppa, voci: list[Voce]) -> dict:
+    """Ci sono tutti i frame, e l'audio è quello del film nello stesso punto?"""
+    n, da = toppa.b - toppa.a + 1, film.tempi[toppa.a]
+    a, zero = da + n / float(film.fps), nuovo.tempi[0]
+    nuove = [i for i, t in enumerate(nuovo.tracce) if t[0] == "audio"]
+    attese = [v for v in voci if v.tipo == "audio"]
+    uguale = len(nuove) == len(attese)
+    for v, i in zip(attese, nuove):
+        prima, dopo = _audio_nel_tratto(film, v.i, da, a), _audio_nel_tratto(nuovo, i, zero, zero + a - da)
+        if v.copiata:
+            # Ai bordi un pacchetto può cadere a cavallo del taglio: quelli in mezzo devono esserci tutti.
+            uguale &= [x[1] for x in prima[1:-1]] == [x[1] for x in dopo if x[1] in {y[1] for y in prima[1:-1]}]
+        uguale &= bool(prima) == bool(dopo) and (not prima or all(
+            abs((x[0] - da) - (y[0] - zero)) < 0.1 for x, y in ((prima[0], dopo[0]), (prima[-1], dopo[-1]))))
+    esito = {"frame_uguali": len(nuovo.tempi) == n, "audio_uguale": bool(uguale)}
+    return esito | {"ok": all(esito.values())}
+
+
+def _audio_nel_tratto(film: Film, indice: int, da: float, a: float) -> list[tuple[float, bytes]]:
+    """(istante, dati) dei pacchetti di una traccia che cominciano tra 'da' e 'a'."""
+    pacchetti = []
+    with av.open(str(film.percorso)) as c:
+        if da > 1:
+            c.seek(int((da - 1) * av.time_base))
+        for p in c.demux(c.streams[indice]):
+            t = None if p.pts is None else float(p.pts * p.time_base)
+            if t is not None and t >= a - 0.0005:
+                break
+            if t is not None and t >= da - 0.0005:
+                pacchetti.append((t, bytes(p)))
+    return pacchetti
+
+
+def riordina(film: Film, nuovo: Film, formato: Formato, seguito: Seguito | None = None) -> bool:
+    """Quando una traccia va convertita, ffmpeg a volte scrive i primi secondi di audio lontano dalle immagini (dipende
+    da quanto è occupato il computer). Una seconda passata, di sola copia, li rimette accanto. Vero se è servita."""
+    if (distacco := distacco_audio(nuovo)) <= max(DISTACCO_MASSIMO, distacco_audio(film) + 0.5):
+        return False
+    file = nuovo.percorso
+    if shutil.disk_usage(file.parent).free < file.stat().st_size * 1.1:
+        return False
+    ordinato, extra, seguito = file.with_name(f"{file.stem}.ordinato{file.suffix}"), [], seguito or Seguito()
+    if formato is not MKV:
+        extra = ["-map", "-0:d", *(["-tag:v", "hvc1"] if nuovo.codec == "hevc" else []),
+                 *(["-video_track_timescale", film.fps.numerator] if passo_esatto(film) else [])]
+    try:
+        # Quanti secondi di film ffmpeg può tenere da parte per rimettere in ordine i pezzi.
+        finestra = round((min(distacco, 300) + 10) * 1e6)
+        seguito.ffmpeg("-i", file, "-map", 0, *extra, "-c", "copy", "-max_interleave_delta", finestra, *_chiusura(formato),
+                       ordinato, frame=len(film.tempi), da=seguito.avanzamento, a=seguito.avanzamento)
+        ordinato.replace(file)
+    finally:
+        ordinato.unlink(missing_ok=True)
+    return True
+
+
+def verifica_contenitore(film: Film, nuovo: Film, voci: list[Voce], toccate: dict | None = None) -> dict:
     """Dopo un cambio di contenitore i dati compressi del video devono essere gli stessi, byte per byte."""
-    esito = controlla_contenitore(film, nuovo, voci)
+    esito = controlla_contenitore(film, nuovo, voci, toccate)
     prima, dopo = (_pacchetti(f, [f.indice_video])[0] for f in (film, nuovo))
     esito["video_identico"] = [x[1] for x in prima] == [x[1] for x in dopo]
     esito["ok"] = contenitore_ok(esito) and esito["video_identico"]
@@ -243,8 +361,10 @@ def verifica(film: Film, nuovo: Film, toppe: list[Toppa], cartella: Path, seguit
     return esito
 
 
-def controlla_contenitore(film: Film, nuovo: Film, voci: list[Voce] | None = None) -> dict:
-    """Tutto quello che si può confrontare senza decodificare il video. 'voci' sono le tracce che ci si aspetta."""
+def controlla_contenitore(film: Film, nuovo: Film, voci: list[Voce] | None = None, toccate: dict | None = None) -> dict:
+    """Tutto quello che si può confrontare senza decodificare il video. 'voci' sono le tracce che ci si aspetta.
+    toccate: per ogni traccia con l'audio modificato, gli intervalli dove può essere diversa; None se lo è tutta."""
+    toccate = toccate or {}
     voci = tracce(film)[0] if voci is None else voci
     esito = {"frame_uguali": len(film.tempi) == len(nuovo.tempi)}
     # Istanti contati dal primo frame: spostare tutte le tracce insieme non cambia nulla per chi guarda.
@@ -261,7 +381,8 @@ def controlla_contenitore(film: Film, nuovo: Film, voci: list[Voce] | None = Non
         with ThreadPoolExecutor(2) as due:
             prima, dopo = due.map(_pacchetti, (film, nuovo), ([v.i for v, _ in coppie], [i for _, i in coppie]))
         esito["audio_sottotitoli_identici"] = all(
-            _stessi(x, y, zero_a, zero_b) if v.copiata else v.tipo != "audio" or _stessa_durata(x, y, zero_a, zero_b)
+            _stessi(x, y, zero_a, zero_b, toccate.get(v.i, ())) if v.copiata and toccate.get(v.i, ()) is not None
+            else v.tipo != "audio" or _stessa_durata(x, y, zero_a, zero_b, allungata=v.i in toccate)
             for (v, _), x, y in zip(coppie, prima, dopo))
     else:
         esito["audio_sottotitoli_identici"] = False
@@ -272,27 +393,58 @@ def controlla_contenitore(film: Film, nuovo: Film, voci: list[Voce] | None = Non
     esito["capitoli_uguali"] = len(c1) == len(c2) and all(
         (abs(x[0] - y[0]) <= tolleranza or not nuovo.da_mkv and k == 0) and x[1] == y[1]
         for k, (x, y) in enumerate(zip(c1, c2)))
+    esito["distacco_audio_s"] = round(distacco_audio(nuovo), 2)
+    # MP4 e MOV hanno un indice di ogni pezzo: i lettori ritrovano l'audio anche se non è proprio accanto.
+    massimo = DISTACCO_MASSIMO if nuovo.da_mkv else DISTACCO_CON_INDICE
+    esito["audio_vicino"] = esito["distacco_audio_s"] <= massimo or esito["distacco_audio_s"] <= distacco_audio(film) + 0.5
     return esito
+
+
+def distacco_audio(film: Film) -> float:
+    """Di quanti secondi, al massimo, l'audio è scritto nel file lontano dalle immagini che accompagna. Chi legge il
+    film dall'inizio alla fine tiene da parte solo pochi istanti: oltre, l'audio c'è ma non si sente."""
+    posti, istanti, audio = [], [], []
+    with av.open(str(film.percorso)) as c:
+        for p in c.demux([s for s in c.streams if s.type == "audio" or s.index == film.indice_video]):
+            if p.pts is not None and p.pos is not None and p.pos >= 0:
+                if p.stream.index == film.indice_video:
+                    posti.append(p.pos)
+                    istanti.append(float(p.pts * p.time_base))
+                else:
+                    audio.append((p.pos, float(p.pts * p.time_base)))
+    if not audio or not posti:
+        return 0.0
+    ordine, audio = np.argsort(posti, kind="stable"), np.array(audio)
+    posti, istanti = np.array(posti)[ordine], np.maximum.accumulate(np.array(istanti)[ordine])
+    # Istante delle immagini scritte appena prima di ogni pezzo di audio. Conta solo l'audio che ha immagini accanto.
+    accanto = istanti[np.maximum(0, np.searchsorted(posti, audio[:, 0]) - 1)]
+    con_immagini = (audio[:, 1] >= istanti[0]) & (audio[:, 1] <= istanti[-1])
+    return float(np.abs(audio[:, 1] - accanto)[con_immagini].max(initial=0.0))
 
 
 def _stessa_lingua(prima: str, dopo: str) -> bool:
     return prima == dopo or dopo in ("-", "und")  # MP4 accetta solo le sigle di tre lettere
 
 
-def _stessi(x: list, y: list, zero_x: float, zero_y: float) -> bool:
+def _stessi(x: list, y: list, zero_x: float, zero_y: float, tranne: list | tuple = ()) -> bool:
+    """Stessi pacchetti negli stessi istanti. Negli intervalli 'tranne', in secondi dal primo frame, il contenuto cambia."""
     return len(x) == len(y) and all(
-        p[1] == q[1] and abs((p[0] - zero_x) - (q[0] - zero_y)) < 0.0025 for p, q in zip(x, y))
+        abs((p[0] - zero_x) - (q[0] - zero_y)) < 0.0025 and
+        (p[1] == q[1] or any(a - 0.001 <= p[0] - zero_x < b for a, b in tranne)) for p, q in zip(x, y))
 
 
-def _stessa_durata(x: list, y: list, zero_x: float, zero_y: float) -> bool:
-    """Per l'audio convertito: comincia e finisce dove cominciava e finiva quello del film."""
-    return bool(x) == bool(y) and (not x or all(
-        abs((p[0] - zero_x) - (q[0] - zero_y)) < 0.25 for p, q in ((x[0], y[0]), (x[-1], y[-1]))))
+def _stessa_durata(x: list, y: list, zero_x: float, zero_y: float, allungata=False) -> bool:
+    """Per l'audio convertito: comincia e finisce dove cominciava e finiva quello del film. Se è stato modificato può
+    anche cominciare prima e finire dopo."""
+    if not x or not y:
+        return not x and not y
+    inizio, fine = ((y[k][0] - zero_y) - (x[k][0] - zero_x) for k in (0, -1))
+    return (inizio < 0.25 and fine > -0.25) if allungata else abs(inizio) < 0.25 and abs(fine) < 0.25
 
 
 def contenitore_ok(esito: dict) -> bool:
     return esito["scarto_tempi_ms"] <= 2 and all(
-        esito[k] for k in ("frame_uguali", "tracce_uguali", "audio_sottotitoli_identici", "capitoli_uguali"))
+        esito[k] for k in ("frame_uguali", "tracce_uguali", "audio_sottotitoli_identici", "capitoli_uguali", "audio_vicino"))
 
 
 def _pacchetti(f: Film, indici: list[int]) -> list[list[tuple[float, str]]]:

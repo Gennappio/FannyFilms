@@ -25,6 +25,12 @@ FORMATI = {f.nome: f for f in (
             "Per continuare in Final Cut, Premiere o DaVinci. Ricodifica tutto il film.", True, 2.4),
 )}
 MKV = FORMATI["mkv"]
+FORMATI_AUDIO = {f.nome: f for f in (
+    Formato("m4a", "M4A", ".m4a", "Leggero, si apre ovunque. Tiene tutti i canali."),
+    Formato("mp3", "MP3", ".mp3", "Il più diffuso. Solo stereo."),
+    Formato("wav", "WAV", ".wav", "Senza perdita, per i programmi di montaggio. Pesa molto di più."),
+)}
+ORIGINALE = Formato("originale", "File generato", ".mp4", "La clip così com'è arrivata.")  # solo per i singoli spezzoni
 
 TESTO = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text", "microdvd", "subviewer", "subviewer1", "sami", "realtext",
          "jacosub", "mpl2", "vplayer", "stl", "pjs"}
@@ -90,9 +96,9 @@ def tracce(film: Film, formato: Formato = MKV) -> tuple[list[Voce], list[str]]:
     return tracce_per(film.tracce, film.indice_video, film.da_mkv, formato)
 
 
-def mappa(voci: list[Voce], video: str) -> list:
-    """Le opzioni di ffmpeg per prendere le tracce dal primo ingresso; quella video arriva da 'video'."""
-    args = [x for v in voci for x in ("-map", video if v.tipo == "video" else f"0:{v.i}")]
+def mappa(voci: list[Voce], video: str, altrove: dict[int, str] | None = None) -> list:
+    """Le opzioni di ffmpeg per prendere le tracce dal primo ingresso, tranne quella video e quelle in 'altrove'."""
+    args = [x for v in voci for x in ("-map", video if v.tipo == "video" else (altrove or {}).get(v.i, f"0:{v.i}"))]
     # Un'impostazione per traccia: basta indicarne una perché ffmpeg smetta di copiare le altre.
     args += ["-map_metadata", 0, *(x for k, v in enumerate(voci) for x in (f"-map_metadata:s:{k}", f"0:s:{v.i}"))]
     args += ["-map_chapters", 0, "-c", "copy"]

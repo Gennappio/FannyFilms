@@ -396,3 +396,61 @@ def test_richieste_non_valide(apri, mkv_semplice, tmp_path):
         assert app.client.post(indirizzo, json={}, headers={"Origin": "https://cattivo.example"}).status_code == 403
     shutil.rmtree(app.lavoro / "spezzoni")
     assert "importalo di nuovo" in app.usa(c, 10, 20, atteso=400)["errore"]
+
+
+# --- un solo spezzone --------------------------------------------------------------------------------------------------
+
+
+def suono(percorso, traccia, da=0.0, durata=None):
+    """Campioni mono a 8 kHz di una traccia audio."""
+    grezzo = subprocess.run(["ffmpeg", "-v", "error", "-i", percorso, "-map", f"0:a:{traccia}", "-af",
+                             f"aresample=8000:async=1:first_pts=0,atrim=start={da}" + (f":duration={durata}" if durata else ""),
+                             "-ac", "1", "-f", "s16le", "-"], check=True, capture_output=True).stdout
+    return np.frombuffer(grezzo, np.int16).astype(float)
+
+
+def sfasamento(x, y):
+    """Di quanti secondi y è in ritardo su x. Il suono di prova cambia nota di continuo, quindi il punto è uno solo."""
+    n, margine = min(len(x), len(y)), 800
+    assert n > 2 * 8000
+    centro = x[margine: n - margine]
+    somiglianze = [np.corrcoef(centro, y[k: k + len(centro)])[0, 1] for k in range(2 * margine)]
+    assert max(somiglianze) > 0.9, max(somiglianze)
+    return (int(np.argmax(somiglianze)) - margine) / 8000
+
+
+@pytest.mark.parametrize("formato, video, audio", [("mkv", None, ["ac3", "aac"]), ("mp4", None, ["ac3", "aac"]),
+                                                   ("h264", "h264", ["aac", "aac"]), ("prores", "prores", ["pcm_s24le"] * 2)])
+def test_salva_un_solo_spezzone(apri, mkv, tmp_path, formato, video, audio):
+    """Il pezzo com'è nel film, con l'audio di quel punto. Vale anche per una versione tolta dal montaggio."""
+    # Un suono che cambia nota di continuo: se l'audio fosse preso da un altro punto, si vedrebbe.
+    film = tmp_path / "suoni.mkv"
+    ff("-i", mkv, "-f", "lavfi", "-t", 10, "-i", "aevalsrc='0.5*sin(2*PI*(200+100*t)*t)':s=48000", "-map", "0:v", "-map", "1:a",
+       "-map", "1:a", "-map", "0:s", "-c:v", "copy", "-c:a:0", "ac3", "-c:a:1", "aac", "-c:s", "copy",
+       "-metadata:s:a:0", "language=ita", "-metadata:s:a:1", "language=eng", film)
+    app = apri(film)
+    app.usa(app.spezzone(clip(tmp_path / "c.mp4")), 100, 159)
+    [v] = app.pronte()
+    app.manda(f"/api/film/{app.id}/montaggio", togli=v["nome"])
+    e = app.esporta(formato, versione=v["nome"])
+    assert e["versione"] == v["nome"] and e["avanzamento"] == 1
+    file, f = app.lavoro / "esportati" / e["file"], Film.apri(film, tmp_path / "x")
+    assert tipi(file) == [("video", video or f.codec), *(("audio", a) for a in audio)]
+    assert numeri(file) == [*range(500, 560)]
+    info = ffprobe_json("-show_streams", "-show_chapters", "-show_format", file)
+    assert not info["chapters"] and abs(float(info["format"]["duration"]) - 60 / float(f.fps)) < 0.06
+    assert [s["tags"]["language"] for s in info["streams"] if s["codec_type"] == "audio"] == ["ita", "eng"]
+    da = f.tempi[100] - f.inizio_contenitore
+    for k in range(2):
+        ritardo = sfasamento(suono(film, k, da + 0.1, 2.2), suono(file, k, 0.1, 2.2))
+        assert abs(ritardo) < 0.012
+    assert app.stato()["montaggio"] == [] and not list(app.lavoro.glob(".lavorazione-*"))
+
+
+def test_spezzone_da_salvare_non_valido(apri, mkv_semplice, tmp_path):
+    app = apri(mkv_semplice)
+    app.usa(app.spezzone(clip(tmp_path / "c.mp4")), 100, 159)
+    [v] = app.pronte()
+    esporta = lambda **d: app.manda(f"/api/film/{app.id}/esporta", 400, nome="x", **d)["errore"]  # noqa: E731
+    assert "non trovato" in esporta(versione="../film") and "sconosciuto" in esporta(formato="originale")
+    assert "sconosciuto" in esporta(formato="originale", versione=v["nome"])  # è un video dell'utente: l'originale ce l'ha già

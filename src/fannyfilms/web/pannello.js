@@ -1,5 +1,5 @@
 // Pannello laterale: modulo di generazione con i prezzi, elenco delle versioni.
-import { $, api, avvisa, el, invia, migliaia } from "/web/comune.js";
+import { $, api, avvisa, conta, el, invia, migliaia } from "/web/comune.js";
 
 export const dollari = (n) => Number(n).toLocaleString("it", { minimumFractionDigits: 2, maximumFractionDigits: 3 }) + " $";
 const MODI = {
@@ -149,7 +149,7 @@ export class Pannello {
 
   #disegna(dati) {
     const gruppi = Map.groupBy(dati.versioni, (v) => `${v.da}-${v.a}`), n = dati.versioni.length;
-    $("tab-versioni").textContent = n ? `Versioni (${n})` : "Versioni";
+    conta("tab-versioni", "Versioni", n);
     $("elenco-versioni").replaceChildren(...[...gruppi.values()].reverse().map((g) => this.#gruppo(g)));
     if (!n) $("elenco-versioni").append(el("p", { className: "tenue", textContent: "Qui compariranno le clip generate e i tuoi video usati in questo film." }));
     $("speso").textContent = Number(dati.speso) ? `Speso finora in tutto: ${dollari(dati.speso)}` : "";
@@ -178,6 +178,7 @@ export class Pannello {
       const usata = this.montaggio.includes(v.nome);
       azioni.unshift(b(usata ? "Togli dal film" : "Usa nel film", () => this.#monta(usata ? { togli: v.nome } : { usa: v.nome })));
     }
+    if (v.stato === "pronta") azioni.push(b("Salva…", () => this.contesto.salva(v), "Salva solo questo spezzone in un file"));
     if (v.annullabile) azioni.push(b("Annulla", fai("annulla")));
     if (v.stato === "interrotta") azioni.push(b("Riprendi", fai("riprendi"), "Non viene pagata due volte"));
     if (v.stato === "errore" && v.recuperabile) azioni.push(b("Riprova", fai("riprendi"), "Non viene pagata di nuovo"));
@@ -237,12 +238,13 @@ export class Pannello {
 
   #disegnaMontaggio({ montaggio, versioni }) {
     const usate = montaggio.map((n) => versioni.find((v) => v.nome === n)).filter(Boolean), { tempo } = this.contesto;
-    $("tab-montaggio").textContent = usate.length ? `Montaggio (${usate.length})` : "Montaggio";
+    conta("tab-montaggio", "Montaggio", usate.length);
     $("elenco-montaggio").replaceChildren(...usate.map((v) => el("article", { className: "versione" },
       el("div", { className: "testa" }, el("strong", { textContent: `Da ${tempo(v.da)} a ${tempo(v.a)}` }), el("span", { textContent: `Versione ${v.numero}` })),
       el("p", { className: "prompt", textContent: v.prompt, title: v.prompt }),
       el("div", { className: "azioni" },
         el("button", { textContent: "Guarda", title: "Riproduce il punto con un po' di contesto", onclick: () => this.contesto.guarda(v) }),
+        el("button", { textContent: "Salva…", title: "Salva solo questo spezzone in un file", disabled: v.stato !== "pronta", onclick: () => this.contesto.salva(v) }),
         el("button", { textContent: "Togli", onclick: () => this.#monta({ togli: v.nome }) })))));
     if (!usate.length) $("elenco-montaggio").append(el("p", { className: "tenue", textContent: "Nelle versioni pronte premi «Usa nel film», oppure metti un tuo video dalla scheda Spezzoni: le sostituzioni compariranno qui e nel player." }));
     $("nota-montaggio").hidden = !usate.length;

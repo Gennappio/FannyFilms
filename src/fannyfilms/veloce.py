@@ -4,6 +4,7 @@ Un video compresso si può tagliare solo sui keyframe. Per ogni sostituzione si 
 precedente a quello successivo, e i nuovi pacchetti prendono il posto dei vecchi con gli stessi istanti.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass
 from itertools import zip_longest
 from pathlib import Path
@@ -13,6 +14,7 @@ import numpy as np
 
 from .ff import ErroreFilm, Seguito, ffmpeg
 from .film import Film
+from .formati import tracce
 from .montaggio import (Toppa, accorpa, codifica_video, contenitore_ok, controlla_contenitore, controlla_toppe,
                         etichette_uscita, filtri_toppe)
 
@@ -122,8 +124,8 @@ def trova_tratti(film: Film, toppe: list[Toppa]) -> tuple[list[Tratto], list[int
 def _ricodifica(film: Film, toppe: list[Toppa], t: Tratto, uscita: Path, seguito: Seguito, da: float, a: float):
     dentro = [x for x in toppe if t.s <= x.a and x.b < t.e]
     partenza = film.seek(t.s)
-    ingressi, filtri, fine = filtri_toppe(film, dentro, partenza)
-    seguito.ffmpeg("-ss", f"{partenza:.6f}", "-i", film.percorso, *ingressi, "-filter_complex", ";".join(filtri),
+    filtri, fine = filtri_toppe(film, dentro, partenza)
+    seguito.ffmpeg("-ss", f"{partenza:.6f}", "-i", film.percorso, "-filter_complex", ";".join(filtri),
                    "-map", fine, "-map_chapters", -1, "-frames:v", t.e - t.s, *codifica_video(film, 0, gop_chiusi=True),
                    *etichette_uscita(film),
                    "-fps_mode", "passthrough", "-enc_time_base", "demux", uscita, frame=t.e - t.s, da=da, a=a)
@@ -154,12 +156,14 @@ def inserisci_veloce(film: Film, toppe: list[Toppa], uscita: Path, cartella: Pat
     seguito = seguito or Seguito()
     controlla_toppe(film, toppe)
     tratti, pts = trova_tratti(film, toppe)
-    totale, fatti, nuovi = sum(t.e - t.s for t in tratti), 0, {}
+    totale, fatti, nuovi = sum(t.e - t.s for t in tratti), 0, defaultdict(list)
     for k, t in enumerate(tratti):
         file, quota = cartella / f"tratto-{k}.mkv", 0.6 * fino_a / totale
         _ricodifica(film, toppe, t, file, seguito, quota * fatti, quota * (fatti + t.e - t.s))
         fatti += t.e - t.s
-        nuovi[t.i] = _pacchetti_nuovi(film, file, t)
+        # Ogni pacchetto nuovo prende il posto di uno vecchio: scriverli tutti insieme li allontanerebbe dall'audio.
+        for n, x in enumerate(_pacchetti_nuovi(film, file, t)):
+            nuovi[min(t.i + n, t.j)].append(x)
 
     ordine = sorted(pts)
     posto = {x: n for n, x in enumerate(ordine)}
@@ -173,11 +177,15 @@ def inserisci_veloce(film: Film, toppe: list[Toppa], uscita: Path, cartella: Pat
     # Il muxer vuole dts crescenti e mai oltre il pts; nel file MKV finisce solo il pts.
     ritardo = max(ordine[k] - ordine[n] for k, n in enumerate(sequenza))
 
-    solo_video = cartella / "video.mkv"
+    base = cartella / "base.mkv"
+    comprese = [x.i for x in tracce(film)[0] if x.copiata and x.tipo in ("audio", "subtitle")]
     with av.open(str(film.percorso)) as origine, \
-            av.open(str(solo_video), "w", format="matroska", options={"avoid_negative_ts": "disabled"}) as esce:
+            av.open(str(base), "w", format="matroska", options={"avoid_negative_ts": "disabled"}) as esce:
         v = origine.streams[film.indice_video]
-        traccia, scritti = esce.add_stream_from_template(v), 0
+        traccia, scritti, q = esce.add_stream_from_template(v), 0, 0
+        altre = {i: esce.add_stream_from_template(origine.streams[i]) for i in comprese}
+        for i, x in altre.items():
+            x.disposition = origine.streams[i].disposition
         intestazione = _con_lunghezza(_parametri(film.codec, v.codec_context.extradata))
 
         def scrivi(frame: int, chiave: bool, dati: bytes):
@@ -188,7 +196,13 @@ def inserisci_veloce(film: Film, toppe: list[Toppa], uscita: Path, cartella: Pat
             esce.mux(p)
             scritti += 1
 
-        for q, p in enumerate(p for p in origine.demux(v) if p.pts is not None):
+        for p in origine.demux([v, *(origine.streams[i] for i in comprese)]):
+            if p.pts is None:
+                continue
+            if p.stream.index != film.indice_video:
+                p.stream = altre[p.stream.index]
+                esce.mux(p)
+                continue
             for x in nuovi.get(q, ()):
                 scrivi(*x)
             if q in tenuti:
@@ -201,8 +215,9 @@ def inserisci_veloce(film: Film, toppe: list[Toppa], uscita: Path, cartella: Pat
             if q % 2000 == 0:
                 seguito.controlla()
                 seguito.avanzamento = fino_a * (0.6 + 0.2 * q / len(pts))
-    accorpa(film, solo_video, uscita, seguito, da=0.8 * fino_a, a=fino_a)
-    solo_video.unlink()
+            q += 1
+    accorpa(film, base, comprese, uscita, seguito, da=0.8 * fino_a, a=fino_a)
+    base.unlink()
     return tratti
 
 

@@ -1,6 +1,7 @@
 """Chiamate a ffmpeg/ffprobe con errori leggibili."""
 
 import json
+import signal
 import subprocess
 import threading
 
@@ -50,7 +51,7 @@ class Seguito:
             self._processo = None
         self.controlla()
         if p.returncode:
-            raise ErroreFilm(f"ffmpeg non riuscito:\n{errori[0].strip()[-1500:]}")
+            raise ErroreFilm(_spiega("ffmpeg", p.returncode, errori[0]))
         self.avanzamento = a
 
 
@@ -65,6 +66,13 @@ def ffprobe_json(*args) -> dict:
 def _esegui(cmd, cartella=None) -> bytes:
     p = subprocess.run(cmd, capture_output=True, cwd=cartella)
     if p.returncode != 0:
-        coda = p.stderr.decode(errors="replace").strip()[-1500:]
-        raise ErroreFilm(f"{cmd[0]} non riuscito:\n{coda}")
+        raise ErroreFilm(_spiega(cmd[0], p.returncode, p.stderr.decode(errors="replace")))
     return p.stdout
+
+
+def _spiega(programma: str, codice: int, errori: str) -> str:
+    """Chi viene chiuso di forza non fa in tempo a scrivere perché: il numero del segnale è l'unico indizio."""
+    if codice == -signal.SIGKILL:
+        return f"macOS ha chiuso {programma} a metà lavoro: di solito succede quando la memoria del computer è esaurita."
+    coda = errori.strip()[-1500:] or (f"si è interrotto da solo (segnale {-codice})." if codice < 0 else f"codice {codice}.")
+    return f"{programma} non riuscito:\n{coda}"

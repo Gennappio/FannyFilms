@@ -1,6 +1,7 @@
 // I video dell'utente: importarli, sceglierne una parte, metterla al posto della selezione.
 import { $, api, avvisa, durata, el, invia, migliaia } from "/web/comune.js";
 import { Cercatore } from "/web/lettore.js";
+import { eUnSuono } from "/web/suono.js";
 
 export class Spezzoni {
   constructor(contesto) {
@@ -83,7 +84,9 @@ export class Spezzoni {
       dentro = 0;
       mostra(false);
       if (document.querySelector("dialog[open]")) return avvisa("Per un film intero usa «Importa un altro film»: qui si trascinano gli spezzoni, dopo averne aperto uno.");
-      this.carica([...e.dataTransfer.files]);
+      const file = [...e.dataTransfer.files], suoni = file.filter(eUnSuono), video = file.filter((f) => !eUnSuono(f));
+      if (video.length) this.carica(video);
+      if (suoni.length) this.contesto.suoni(suoni);
     });
   }
 

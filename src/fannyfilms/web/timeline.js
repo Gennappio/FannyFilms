@@ -1,11 +1,12 @@
 // Timeline disegnata su canvas. Ogni miniatura copre un numero intero di frame ("passo"): è il livello di zoom.
-const RIGHELLO = 22, ALTEZZA = 72, PRESA = 9, CALAMITA = 7;
+const RIGHELLO = 22, ALTEZZA = 72, ONDA = 46, PRESA = 9, CALAMITA = 7;
+const PER_FRAME = 8; // valori della forma d'onda per ogni frame
 const css = (nome) => getComputedStyle(document.documentElement).getPropertyValue(nome).trim();
 
 export class Timeline {
   constructor(striscia, panoramica, azioni) {
     Object.assign(this, { striscia, panoramica, azioni, film: null, frame: 0, selezione: null, inizio: 0, livello: 0 });
-    this.colore = { scelta: css("--scelta"), testo: css("--testo"), innesto: css("--innesto"), tenue: css("--tenue"), piano: css("--piano") };
+    this.colore = { scelta: css("--scelta"), testo: css("--testo"), innesto: css("--innesto"), suono: css("--suono"), tenue: css("--tenue"), piano: css("--piano") };
     this.fogli = new Map();
     this.miniature = new Map();
     this.coda = [];
@@ -15,7 +16,9 @@ export class Timeline {
   }
 
   carica(film, base, vista) {
-    Object.assign(this, { film, base, selezione: null, innesti: [], sfondo: null, coda: [], sopra: null });
+    Object.assign(this, { film, base, selezione: null, innesti: [], sfondo: null, coda: [], sopra: null, onda: null, suoni: [], notaOnda: "Preparo la forma d'onda…" });
+    this.alta = ALTEZZA + (film.audio ? ONDA : 0); // immagini e, sotto, il suono
+    this.striscia.style.height = `${RIGHELLO + this.alta + 4}px`;
     this.fogli.clear();
     this.miniature.clear();
     const k = film.miniature.passo;
@@ -47,6 +50,12 @@ export class Timeline {
       const x = this.x(frame);
       if (x < 0 || x + Math.min(this.px, 40) > this.w) this.#scorriA(frame - (this.w / this.px) * 0.1);
     }
+    this.disegna();
+  }
+
+  // livelli: la forma d'onda, sempre più riassunta; suoni: gli intervalli [da, a) dove l'audio è stato modificato.
+  mostraOnda(livelli, suoni, nota) {
+    Object.assign(this, { onda: livelli ?? this.onda, suoni, notaOnda: nota ?? this.notaOnda });
     this.disegna();
   }
 
@@ -152,7 +161,7 @@ export class Timeline {
     const g = this.striscia.getContext("2d"), { w, px, passo, film, colore } = this, k = film.miniature.passo;
     g.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
     g.fillStyle = colore.piano;
-    g.fillRect(0, 0, w, RIGHELLO + ALTEZZA + 4);
+    g.fillRect(0, 0, w, RIGHELLO + this.alta + 4);
     const fine = Math.min(film.frame, Math.ceil(this.bordo(w))), y = RIGHELLO;
 
     for (let f = Math.floor(this.inizio / passo) * passo; f < fine; f += passo) {
@@ -185,15 +194,17 @@ export class Timeline {
         g.fillRect(x - 0.5, y - 5, 1, ALTEZZA + 5);
       }
     }
+    const { alta } = this;
+    if (film.audio) this.#disegnaOnda(g);
     if (this.selezione) {
       const a = this.x(this.selezione.a), b = this.x(this.selezione.b + 1);
       g.fillStyle = "#0008";
-      g.fillRect(0, y, Math.max(0, a), ALTEZZA);
-      g.fillRect(b, y, Math.max(0, w - b), ALTEZZA);
+      g.fillRect(0, y, Math.max(0, a), alta);
+      g.fillRect(b, y, Math.max(0, w - b), alta);
       g.strokeStyle = g.fillStyle = colore.scelta;
       g.lineWidth = 3;
-      g.strokeRect(a + 1.5, y + 1.5, Math.max(1, b - a - 3), ALTEZZA - 3);
-      for (const x of [a, b - 6]) { g.fillStyle = colore.scelta; g.fillRect(x, y, 6, ALTEZZA); g.fillStyle = "#0008"; g.fillRect(x + 2.5, y + ALTEZZA / 2 - 9, 1, 18); }
+      g.strokeRect(a + 1.5, y + 1.5, Math.max(1, b - a - 3), alta - 3);
+      for (const x of [a, b - 6]) { g.fillStyle = colore.scelta; g.fillRect(x, y, 6, alta); g.fillStyle = "#0008"; g.fillRect(x + 2.5, y + ALTEZZA / 2 - 9, 1, 18); }
     }
     g.fillStyle = colore.innesto;
     for (const i of this.innesti) {
@@ -201,8 +212,8 @@ export class Timeline {
       if (b > 0 && a < w) g.fillRect(a, y + ALTEZZA - 6, Math.max(3, b - a), 6);
     }
     const x = this.x(this.frame), largo = Math.max(2, px);
-    if (px > 12) { g.strokeStyle = "#fff"; g.lineWidth = 2; g.strokeRect(x + 1, y + 1, largo - 2, ALTEZZA - 2); }
-    else { g.fillStyle = "#000"; g.fillRect(x - 1, y, 4, ALTEZZA); g.fillStyle = "#fff"; g.fillRect(x, 4, 2, y + ALTEZZA - 4); }
+    if (px > 12) { g.strokeStyle = "#fff"; g.lineWidth = 2; g.strokeRect(x + 1, y + 1, largo - 2, alta - 2); }
+    else { g.fillStyle = "#000"; g.fillRect(x - 1, y, 4, alta); g.fillStyle = "#fff"; g.fillRect(x, 4, 2, y + alta - 4); }
     g.fillStyle = "#fff";
     g.beginPath();
     const c = px > 12 ? x + px / 2 : x + 1;
@@ -212,6 +223,37 @@ export class Timeline {
     s.setAttribute("aria-valuemax", film.frame - 1);
     s.setAttribute("aria-valuenow", this.frame);
     s.setAttribute("aria-valuetext", `${tempo}, frame ${this.frame}`);
+  }
+
+  #disegnaOnda(g) {
+    const { w, colore, onda } = this, y = RIGHELLO + ALTEZZA, meta = y + ONDA / 2, normale = new Path2D(), modificata = new Path2D();
+    g.fillStyle = "#121212";
+    g.fillRect(0, y, w, ONDA);
+    const zone = this.suoni.map(([da, a]) => [this.x(da), Math.max(this.x(da) + 2, this.x(a))]).filter(([a, b]) => b > 0 && a < w);
+    g.fillStyle = `${colore.suono}2e`;
+    for (const [a, b] of zone) g.fillRect(a, y, b - a, ONDA);
+    if (!onda) {
+      g.font = "12px system-ui";
+      g.textBaseline = "middle";
+      g.fillStyle = colore.tenue;
+      g.fillText(this.notaOnda, 8, meta);
+      return;
+    }
+    // Il livello in cui ogni pixel riassume pochi valori.
+    const fitti = PER_FRAME / this.px, l = Math.max(0, Math.min(onda.length - 1, Math.floor(Math.log(fitti) / Math.log(4)))), dati = onda[l], passo = 4 ** l;
+    for (let x = 0, z = 0; x < w; x++) {
+      const da = Math.floor((this.bordo(x) * PER_FRAME) / passo), a = Math.max(da + 1, Math.ceil((this.bordo(x + 1) * PER_FRAME) / passo));
+      if (da >= dati.length) break;
+      let v = 0;
+      for (let i = da; i < a && i < dati.length; i++) if (dati[i] > v) v = dati[i];
+      while (z < zone.length && zone[z][1] <= x) z++;
+      const h = Math.max(0.5, (v / 255) * (ONDA / 2 - 3));
+      (z < zone.length && zone[z][0] <= x ? modificata : normale).rect(x, meta - h, 1, 2 * h);
+    }
+    g.fillStyle = "#8b8b8b";
+    g.fill(normale);
+    g.fillStyle = colore.suono;
+    g.fill(modificata);
   }
 
   #disegnaRighello(g) {
@@ -261,6 +303,8 @@ export class Timeline {
     }
     g.fillStyle = this.colore.innesto;
     for (const i of this.innesti) g.fillRect(X(i.da), 0, Math.max(3, X(i.a + 1) - X(i.da)), 4);
+    g.fillStyle = this.colore.suono;
+    for (const [da, a] of this.suoni) g.fillRect(X(da), 4, Math.max(3, X(a) - X(da)), 4);
     g.fillStyle = "#fff";
     g.fillRect(X(this.frame), 0, 2, h);
   }

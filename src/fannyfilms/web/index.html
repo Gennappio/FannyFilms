@@ -30,6 +30,7 @@
         <button role="tab" id="tab-spezzoni" aria-controls="pan-spezzoni" aria-selected="false" tabindex="-1">Spezzoni</button>
         <button role="tab" id="tab-versioni" aria-controls="pan-versioni" aria-selected="false" tabindex="-1">Versioni</button>
         <button role="tab" id="tab-montaggio" aria-controls="pan-montaggio" aria-selected="false" tabindex="-1">Montaggio</button>
+        <button role="tab" id="tab-audio" aria-controls="pan-audio" aria-selected="false" tabindex="-1">Audio</button>
       </div>
 
       <section role="tabpanel" id="pan-genera" aria-labelledby="tab-genera">
@@ -123,6 +124,21 @@
         <div id="elenco-montaggio"></div>
         <p id="nota-montaggio" class="tenue" hidden>Le sostituzioni si salvano da sole. Per avere un file da guardare altrove premi «Esporta film».</p>
       </section>
+
+      <section role="tabpanel" id="pan-audio" aria-labelledby="tab-audio" hidden>
+        <div class="comandi-audio">
+          <button id="audio-taglia" title="Taglia l'audio della selezione: al suo posto resta il silenzio (⌘X)" disabled>Taglia</button>
+          <button id="audio-copia" title="Copia l'audio della selezione (⌘C)" disabled>Copia</button>
+          <button id="audio-incolla" title="Incolla dal punto in cui sei, oppure sulla selezione (⌘V)" disabled>Incolla</button>
+          <button id="audio-annulla" title="Annulla l'ultima modifica all'audio (⌘Z)" disabled>Annulla</button>
+          <button id="audio-importa" title="Musica, voci o rumori da un file" disabled>Importa…</button>
+          <button id="audio-esporta" title="Salva l'audio della selezione o di tutto il film in un file" disabled>Esporta…</button>
+        </div>
+        <p id="nota-audio" class="tenue"></p>
+        <div id="elenco-modifiche"></div>
+        <h2 id="titolo-suoni" hidden>Suoni importati</h2>
+        <div id="elenco-suoni"></div>
+      </section>
     </aside>
   </main>
 
@@ -163,9 +179,13 @@
   </dialog>
 
   <dialog id="esporta" aria-labelledby="titolo-esporta">
-    <h2 id="titolo-esporta">Esporta il film</h2>
+    <h2 id="titolo-esporta"></h2>
     <form id="esportazione">
       <p id="riassunto-esporta"></p>
+      <div class="riga" id="cosa-audio" hidden>
+        <div class="cresce"><label for="tratto-audio">Quale parte</label><select id="tratto-audio"><option value="selezione">La selezione</option><option value="tutto">Tutto il film</option></select></div>
+        <div class="cresce" id="riga-traccia"><label for="traccia-audio">Lingua</label><select id="traccia-audio"></select></div>
+      </div>
       <label for="nome-file">Nome del file</label>
       <div class="con-estensione"><input id="nome-file" autofocus autocomplete="off" spellcheck="false"><span id="estensione" class="tenue"></span></div>
       <fieldset id="formati"><legend>Formato</legend></fieldset>
@@ -181,7 +201,7 @@
     </footer>
   </dialog>
 
-  <div id="rilascio" hidden>Lascia qui i video da usare nel film</div>
+  <div id="rilascio" hidden>Lascia qui i video o i suoni da usare nel film</div>
   <div id="avviso" role="alert" hidden></div>
 </body>
 </html>

@@ -1,10 +1,12 @@
 import { $, api, avvisa, durata, el, invia, migliaia } from "/web/comune.js";
+import { Ascolto } from "/web/ascolto.js";
 import { Confronto } from "/web/confronto.js";
 import { Esporta } from "/web/esporta.js";
 import { Innesti } from "/web/innesti.js";
 import { Lettore } from "/web/lettore.js";
 import { Pannello } from "/web/pannello.js";
 import { Spezzoni } from "/web/spezzoni.js";
+import { Suono } from "/web/suono.js";
 import { Timeline } from "/web/timeline.js";
 
 let film = null, selezione = null, attesaImmagini = null;
@@ -22,6 +24,7 @@ function mostraFrame(n) {
   timeline.mostra(n, motore().inRiproduzione || mostraFrame.segui);
   $("tempo").textContent = tempo(n);
   $("numero").textContent = `frame ${migliaia.format(n)} di ${migliaia.format(film.frame - 1)}`;
+  suono.descrivi();
   ricorda();
 }
 
@@ -30,7 +33,7 @@ function mostraStato(attivo) {
   $("play").setAttribute("aria-label", attivo ? "Ferma" : "Riproduci");
 }
 
-const innesti = new Innesti($("schermo"), $("video"));
+const innesti = new Innesti($("schermo"), $("video")), ascolto = new Ascolto($("video"));
 const lettore = new Lettore($("video"), (n) => { innesti.segui(n, lettore.inRiproduzione && !confronto.aperto); if (!confronto.aperto) mostraFrame(n); }, (s) => { if (!confronto.aperto) mostraStato(s); });
 const confronto = new Confronto($("confronto"), { frame: mostraFrame, stato: mostraStato, chiuso: () => chiudiConfronto() });
 const motore = () => (confronto.aperto ? confronto : lettore); // chi risponde ai comandi
@@ -46,6 +49,24 @@ function mostraMontaggio(si) {
   innesti.visibili = si;
   $("mostra-montaggio").setAttribute("aria-pressed", si);
   innesti.segui(lettore.frame, lettore.inRiproduzione);
+  ascolto.mostra(si);
+}
+
+// Il pulsante che mostra l'originale serve solo se qualcosa è cambiato, nelle immagini o nel suono.
+function cambiamenti(quanti) {
+  Object.assign(cambiamenti, quanti);
+  $("mostra-montaggio").hidden = !cambiamenti.video && !cambiamenti.audio;
+}
+
+// Riproduce un punto con un po' di contesto.
+function rivedi(da, a) {
+  if (confronto.aperto) chiudiConfronto();
+  mostraMontaggio(true);
+  seleziona(null);
+  const margine = Math.round((1.5 * film.fps[0]) / film.fps[1]), x = Math.max(0, da - margine), y = Math.min(film.frame - 1, a + margine);
+  timeline.inquadra(x, y);
+  lettore.riproduci(x, y);
+  if (document.activeElement?.matches("button:not(:focus-visible)")) document.activeElement.blur(); // così la barra spaziatrice mette in pausa
 }
 
 function chiudiConfronto(n = confronto.frame) {
@@ -62,30 +83,30 @@ const timeline = new Timeline($("striscia"), $("panoramica"), {
 });
 
 const pannello = new Pannello({
-  tempo, confronta,
+  tempo, confronta, salva: (v) => esporta.apri(v),
   riusaSpezzone: (v) => spezzoni.riusa(v),
   cambiato: ({ montaggio, versioni, esportazione }) => {
     esporta.segui(montaggio.length, esportazione);
     const usate = versioni.filter((v) => montaggio.includes(v.nome) && v.marca).map((v) => ({ da: v.da, a: v.a, src: pannello.src(v) }));
     innesti.carica(film, usate);
     timeline.innesta(usate);
-    $("mostra-montaggio").hidden = !usate.length;
+    cambiamenti({ video: usate.length });
     if (!lettore.inRiproduzione) innesti.segui(lettore.frame, false);
   },
-  guarda: (v) => {
-    if (confronto.aperto) chiudiConfronto();
-    mostraMontaggio(true);
-    seleziona(null);
-    const margine = Math.round((1.5 * film.fps[0]) / film.fps[1]), a = Math.max(0, v.da - margine), b = Math.min(film.frame - 1, v.a + margine);
-    timeline.inquadra(a, b);
-    lettore.riproduci(a, b);
-  },
+  guarda: (v) => rivedi(v.da, v.a),
   seleziona: (s, vai) => { if (confronto.aperto) chiudiConfronto(); seleziona(s); if (vai) { timeline.inquadra(s.a, s.b); salta(s.a); } },
 });
 
-const esporta = new Esporta({ aggiorna: () => pannello.aggiorna() });
+const esporta = new Esporta({ tempo, aggiorna: () => pannello.aggiorna(), selezione: () => selezione, audio: () => suono.stato });
+const suono = new Suono({
+  tempo, frame: () => motore().frame, scheda: (nome) => pannello.scheda(nome), esporta: () => esporta.apri(null, true),
+  ferma: () => { if (motore().inRiproduzione) motore().alterna(); }, ascolta: (m) => rivedi(m.da, m.a),
+  cambiato: ({ zone, modifiche }) => { ascolto.carica(film, zone); timeline.mostraOnda(null, zone); cambiamenti({ audio: modifiche.length }); esporta.aggiornaAudio(); },
+  onda: (livelli, zone, nota) => timeline.mostraOnda(livelli, zone, nota),
+});
 const spezzoni = new Spezzoni({
   tempo, film: () => film, frame: () => motore().frame, scheda: (nome) => pannello.scheda(nome),
+  suoni: (file) => (film ? suono.porta(file) : avvisa("Apri prima un film.")),
   seleziona: (s, vai) => { if (confronto.aperto) chiudiConfronto(); seleziona(s); if (vai) timeline.inquadra(s.a, s.b); },
   creata: async ({ tolte }) => { pannello.annunciaTolte(tolte); await pannello.aggiorna(); mostraMontaggio(true); pannello.scheda("versioni"); },
 });
@@ -123,6 +144,7 @@ function seleziona(nuova) {
   timeline.seleziona(nuova);
   pannello.seleziona(nuova);
   spezzoni.seleziona(nuova);
+  suono.seleziona(nuova);
   if (lettore.ciclo && nuova) lettore.ciclo = nuova;
   $("selezione-vuota").hidden = !!nuova;
   $("selezione-piena").hidden = !nuova;
@@ -201,6 +223,9 @@ async function apri(id) {
   lettore.carica(film, copia(id));
   esporta.carica(film);
   pannello.carica(film);
+  cambiamenti({ video: 0, audio: 0 });
+  ascolto.carica(film, []);
+  suono.carica(film);
   const s = prima.selezione;
   seleziona(s && s.a >= 0 && s.b < film.frame && s.a <= s.b ? s : null);
   lettore.vai(prima.frame ?? 0);
@@ -296,7 +321,13 @@ const tasti = {
 };
 document.addEventListener("keydown", (e) => {
   if (e.key.toLowerCase() === "s" && (e.metaKey || e.ctrlKey) && film) { e.preventDefault(); return esporta.apri(); }
-  if (!film || document.querySelector("dialog[open]") || e.target.matches("input, textarea, select") || e.metaKey || e.ctrlKey) return;
+  if (!film || document.querySelector("dialog[open]") || e.target.matches("input, textarea, select")) return;
+  if (e.metaKey || e.ctrlKey) { // gli appunti lavorano sull'audio, a meno che non ci sia del testo selezionato
+    const comando = { x: "taglia", c: "copia", v: "incolla", z: "annulla" }[e.key.toLowerCase()];
+    if (!comando || e.shiftKey || e.altKey || String(getSelection())) return;
+    e.preventDefault();
+    return suono[comando]();
+  }
   const secondo = Math.round(film.fps[0] / film.fps[1]);
   const passi = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
   if (passi) salta(motore().frame + passi * (e.shiftKey ? secondo : 1));

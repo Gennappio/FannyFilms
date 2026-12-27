@@ -7,6 +7,11 @@ export function el(tag, proprieta = {}, ...figli) {
   return e;
 }
 
+// Il nome di una scheda, con quante cose contiene.
+export function conta(id, nome, quante) {
+  $(id).replaceChildren(nome, ...(quante ? [" ", el("small", { textContent: quante })] : []));
+}
+
 export async function api(indirizzo, opzioni = {}) {
   const r = await fetch(indirizzo, opzioni), dati = await r.json();
   if (!r.ok) throw new Error(dati.errore ?? `Errore ${r.status}`);

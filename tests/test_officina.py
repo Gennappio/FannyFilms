@@ -260,3 +260,17 @@ def test_esportazione_completa_a_richiesta(app):
             break
         time.sleep(0.05)
     assert e["stato"] == "pronta" and e["completa"], e
+
+
+def test_salva_la_clip_generata(app):
+    """Il file di Higgsfield così com'è, senza doverlo mettere nel film."""
+    app.genera()
+    [v] = app.attendi("pronta")
+    r = app.client.post(f"/api/film/{app.id}/esporta", json={"nome": "clip", "formato": "originale", "versione": v["nome"]})
+    assert r.status_code == 200 and app.versioni()["montaggio"] == []
+    for _ in range(200):
+        if (e := app.versioni()["esportazione"])["stato"] != "in corso":
+            break
+        time.sleep(0.05)
+    assert e["stato"] == "pronta" and e["file"] == "clip.mp4" and e["versione"] == v["nome"]
+    assert (app.lavoro / "esportati/clip.mp4").read_bytes() == (app.lavoro / v["nome"] / "generato.mp4").read_bytes()
