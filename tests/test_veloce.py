@@ -2,6 +2,7 @@
 
 import subprocess
 
+import av
 import numpy as np
 import pytest
 from conftest import A as ALT, AREA_H, BANDA, FPS, L, N, codifica, decodifica, disegna, leggi
@@ -86,3 +87,29 @@ def test_la_verifica_si_accorge_dei_danni(mkv_semplice, tmp_path):
     except ErroreFilm:
         pass
     assert ffprobe_json("-show_format", tmp_path / "n.mkv")["format"]["tags"]["title"] == "Film di prova"
+
+
+def salta_e_leggi(percorso, da, a):
+    """Come un lettore: guarda dal frame 'da', poi salta ad 'a' senza riaprire il file."""
+    letti = []
+    with av.open(str(percorso)) as c:
+        v = c.streams.video[0]
+        for punto in (da, a):
+            c.seek(int(punto / float(v.average_rate) / v.time_base), stream=v)
+            v.codec_context.flush_buffers()
+            for _, f in zip(range(12), c.decode(v)):
+                letti.append(leggi(f.to_ndarray(format="rgb24")[BANDA: BANDA + AREA_H]))
+    return letti[12:]
+
+
+@pytest.mark.parametrize("codec, extra", [("libx264", ["-x264-params", "cabac=0:8x8dct=0:ref=1:keyint=48"]),
+                                          ("libx265", ["-x265-params", "log-level=error:keyint=48:ctu=32:sao=0:ref=1"])])
+def test_si_puo_saltare_da_un_punto_all_altro(tmp_path, codec, extra):
+    """Il pezzo ricodificato ha intestazioni diverse dal resto: ogni keyframe deve portare le proprie."""
+    codifica(tmp_path / "f.mkv", (np.pad(disegna(n), ((BANDA, BANDA), (0, 0), (0, 0))).tobytes() for n in range(N)), L, ALT,
+             FPS, "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-pix_fmt", "yuv420p", "-c:v", codec, *extra)
+    film = Film.apri(tmp_path / "f.mkv", tmp_path)
+    _, _, nuovo = prova(film, [toppa(tmp_path, 60, 83)], tmp_path)
+    for da, a in ((70, 200), (70, 10), (200, 70), (10, 70)):
+        attesi = salta_e_leggi(film.percorso, da, a)
+        assert salta_e_leggi(nuovo.percorso, da, a) == [1023 - n if 60 <= n <= 83 else n for n in attesi], (da, a)

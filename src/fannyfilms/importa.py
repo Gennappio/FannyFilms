@@ -1,4 +1,4 @@
-"""Prepara un film per il visualizzatore: copia leggera, miniature e tagli.
+"""Prepara un film o uno spezzone per l'app: copia leggera, miniature e tagli.
 
 La copia ha esattamente gli stessi frame dell'originale, a frequenza costante: il frame n della copia
 è il frame n del film. Il lavoro è diviso in blocchi paralleli, e ogni blocco viene controllato
@@ -13,12 +13,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from .ff import Annullata, ErroreFilm
+from .converti import converti, esamina, leggi_info
+from .ff import Annullata, ErroreFilm, Seguito
 from .film import Film, impronta, tempi_dai_pacchetti, tempi_in_cache
 
 LARGHEZZA_MINIATURA, LATO_FOGLIO = 192, 10
 PARALLELI = 3  # misurato: oltre tre blocchi la velocità non cresce
-ESTENSIONI = {".mkv", ".mp4", ".mov", ".m4v", ".avi", ".webm", ".ts", ".m2ts"}
+ESTENSIONI = {".mkv", ".mp4", ".mov", ".m4v", ".avi", ".webm", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".vob", ".wmv", ".asf",
+              ".flv", ".f4v", ".3gp", ".ogv", ".mxf", ".divx"}
 
 
 class FrameDiversi(ErroreFilm):
@@ -26,22 +28,33 @@ class FrameDiversi(ErroreFilm):
 
 
 class Importazione:
-    def __init__(self, percorso, lavoro: Path):
+    """raccolta="film": il film da modificare, letto sempre dal suo posto. raccolta="spezzoni": un video da mettere nel
+    film; se ne tiene una copia, perché chi lo importa può poi spostarlo o cancellarlo."""
+
+    def __init__(self, percorso, lavoro: Path, raccolta="film", nome: str | None = None):
         self.percorso, self.lavoro = Path(percorso).expanduser().resolve(), lavoro
+        self.raccolta, self.nome = raccolta, nome or self.percorso.stem
         if self.percorso.suffix.lower() not in ESTENSIONI:
             raise ErroreFilm("Questo file non sembra un video.")
         if not self.percorso.is_file():
             raise ErroreFilm(f"File non trovato: {self.percorso}")
         self.id = impronta(self.percorso)
-        self.stato, self.avanzamento, self.errore = "in corso", 0.0, None
+        self.stato, self.errore, self.fase = "in corso", None, ""
+        self.seguito, self._avanzamento, self._quota = Seguito(), 0.0, 0.0
         self._ferma, self._processi, self._blocco = threading.Event(), set(), threading.Lock()
 
     @property
     def cartella(self) -> Path:
-        return self.lavoro / "film" / self.id
+        return self.lavoro / self.raccolta / self.id
+
+    @property
+    def avanzamento(self) -> float:
+        """La conversione, quando serve, occupa la prima parte della barra."""
+        return self._quota * self.seguito.avanzamento + (1 - self._quota) * self._avanzamento
 
     def annulla(self):
         self._ferma.set()
+        self.seguito.annulla()
         with self._blocco:
             for p in self._processi:
                 p.kill()  # i file parziali vengono comunque buttati
@@ -53,10 +66,10 @@ class Importazione:
             if not (self.cartella / "indice.json").exists():
                 shutil.rmtree(parziale, ignore_errors=True)
                 parziale.mkdir(parents=True)
-                self._prepara(parziale)
+                self._prepara(parziale, *self._materiale())
                 shutil.rmtree(self.cartella, ignore_errors=True)
                 parziale.rename(self.cartella)
-            self.stato, self.avanzamento = "pronto", 1.0
+            self.stato, self._avanzamento = "pronto", 1.0
         except Annullata:
             self.stato = "annullato"
         except Exception as e:  # noqa: BLE001 - l'errore va mostrato nell'interfaccia, non perso nel thread
@@ -65,32 +78,59 @@ class Importazione:
         finally:
             shutil.rmtree(parziale, ignore_errors=True)
 
-    def _prepara(self, cartella: Path):
+    def _materiale(self) -> tuple[Path, tuple | None, str | None]:
+        """Il file su cui lavorare, gli istanti dei suoi frame se già noti, e perché è stato convertito."""
+        deposito, info = self.lavoro / "materiale", leggi_info(self.percorso)
+        cura, tempi = esamina(self.percorso, info, da_montare=self.raccolta == "film")
+        if cura is None and self.raccolta == "film":
+            return self.percorso, tempi, None
+        deposito.mkdir(parents=True, exist_ok=True)
+        pronto = deposito / (self.id + (self.percorso.suffix.lower() if cura is None else ".mkv"))
+        if not pronto.exists():
+            parziale = pronto.with_stem(self.id + ".parziale")
+            try:
+                if cura is None:
+                    # -c: su un disco del Mac la copia è immediata e non occupa altro spazio.
+                    subprocess.run(["cp", "-c", self.percorso, parziale], capture_output=True)
+                    if not parziale.exists() or parziale.stat().st_size != self.percorso.stat().st_size:
+                        shutil.copyfile(self.percorso, parziale)
+                else:
+                    self.fase, self._quota = f"Preparo una copia adatta: il video {cura.motivo}", 0.7
+                    converti(self.percorso, info, cura, parziale, self.seguito)
+                parziale.replace(pronto)
+            finally:
+                parziale.unlink(missing_ok=True)
+                self.fase = ""
+        return pronto, tempi, cura and cura.motivo
+
+    def _prepara(self, cartella: Path, percorso: Path, tempi: tuple | None, motivo: str | None):
         cache = self.lavoro / "cache"
-        in_cache = tempi_in_cache(self.percorso, cache)
+        in_cache = tempi_in_cache(percorso, cache)
         if in_cache.exists():
-            film = Film.apri(self.percorso, cache)
+            film = Film.apri(percorso, cache)
             punteggi = self._video(film, cartella)
         else:
             # Leggere i tempi dai pacchetti è quasi istantaneo, ma un file tagliato male può contenere
             # pacchetti non decodificabili: in quel caso i blocchi non tornano e si decodifica tutto.
-            film = Film.apri(self.percorso, cache, tempi=tempi_dai_pacchetti(self.percorso))
+            film = Film.apri(percorso, cache, tempi=tempi or tempi_dai_pacchetti(percorso))
             try:
                 punteggi = self._video(film, cartella)
                 cache.mkdir(parents=True, exist_ok=True)
                 in_cache.write_text(json.dumps(film.tempi))
             except FrameDiversi:
-                film = Film.apri(self.percorso, cache)
+                film = Film.apri(percorso, cache)
                 punteggi = self._video(film, cartella)
         passo = _passo(film)
         indice = {
-            "id": self.id, "nome": self.percorso.stem, "percorso": str(self.percorso), "frame": len(film.tempi),
+            "id": self.id, "nome": self.nome, "percorso": str(percorso), "frame": len(film.tempi),
             "fps": [film.fps.numerator, film.fps.denominator], "larghezza": film.larghezza, "altezza": film.altezza,
             "proporzioni": float(film.larghezza * film.sar / film.altezza), "codec": film.codec,
             "miniature": {"passo": passo, "lato": LATO_FOGLIO, "larghezza": LARGHEZZA_MINIATURA,
                           "altezza": _altezza_miniatura(film)},
-            "tagli": trova_tagli(punteggi),
+            "tagli": trova_tagli(punteggi), "audio": any(t[0] == "audio" for t in film.tracce),
         }
+        if percorso != self.percorso and self.raccolta == "film":
+            indice |= {"origine": str(self.percorso), "convertito": motivo}
         (cartella / "indice.json").write_text(json.dumps(indice, ensure_ascii=False))
 
     def _video(self, film: Film, cartella: Path) -> list[float]:
@@ -110,7 +150,7 @@ class Importazione:
                     a, valori = blocchi[f], f.result()
                     punteggi[a: a + len(valori)] = valori
                     fatti += len(valori)
-                    self.avanzamento = 0.95 * fatti / totale
+                    self._avanzamento = 0.95 * fatti / totale
                 if audio:
                     audio.result()
             except BaseException:

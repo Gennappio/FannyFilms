@@ -202,7 +202,7 @@ def test_montaggio_ed_esportazione(app, mkv_semplice):
     v = app.attendi("pronta", quante=2)
     app.genera(da=150, a=221, modo="modifica", modello="omni", risoluzione="720p", max_usd="0.284")
     v = app.attendi("pronta", quante=3)
-    assert "nessuna sostituzione" in app.client.post(f"/api/film/{app.id}/esporta", json={"nome": "x"}).json()["errore"]
+    assert "identico all'originale" in app.client.post(f"/api/film/{app.id}/esporta", json={"nome": "x"}).json()["errore"]
     assert usa(app, v[2]["nome"]) == {"tolte": []} and usa(app, v[0]["nome"]) == {"tolte": []}
     assert usa(app, v[1]["nome"]) == {"tolte": [v[0]["nome"]]}  # stesso punto: prende il posto dell'altra
     assert app.versioni()["montaggio"] == [v[1]["nome"], v[2]["nome"]]

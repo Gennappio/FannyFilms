@@ -65,7 +65,7 @@ class Officina:
     def _voce(self, scheda: Path, s: dict, numero: int) -> dict:
         nome, cartella = scheda.parent.name, scheda.parent
         fase = self.attivi.get(nome)
-        clip, vista = cartella / "generato.mp4", cartella / "anteprima.mp4"
+        clip, vista = lavori.clip(scheda, s), cartella / "anteprima.mp4"
         if s["stato"] == "completed" and clip.exists():
             stato = "pronta" if vista.exists() and not fase else "errore" if s.get("errore") and not fase else "anteprima"
         elif fase:
@@ -76,10 +76,15 @@ class Officina:
             stato = "interrotta"
         else:
             stato = "preparata"
-        m = modelli.TUTTI[s["modello"]]
-        return {
+        voce = {
             "nome": nome, "numero": numero, "da": s["da"], "a": s["a"], "modo": s["modo"], "prompt": s["prompt"],
-            "modello": s["modello"], "etichetta": m.etichetta, "risoluzione": s["risoluzione"], "stato": stato,
+            "stato": stato, "ritocchi": self._ritocchi(s), "ritmo_diverso": s.get("ritmo_diverso", False),
+            "marca": int(vista.stat().st_mtime * 1000) if vista.exists() else None, "errore": s.get("errore")}
+        if s["modo"] == lavori.SPEZZONE:
+            return voce | {k: s[k] for k in ("spezzone", "inizio", "fine", "ritmo", "quadro")} | {"recuperabile": True}
+        m = modelli.TUTTI[s["modello"]]
+        return voce | {
+            "modello": s["modello"], "etichetta": m.etichetta, "risoluzione": s["risoluzione"],
             "costo": s.get("costo_usd") or str(m.costo(s["risoluzione"], s["secondi"])),
             "addebitata": s["stato"] in IN_CORSO | {"completed"},
             "errore": s.get("errore") or ("Non riuscita. Non viene addebitata." if stato == "errore" else None),
@@ -87,8 +92,6 @@ class Officina:
             "mai_inviata": "idempotenza" not in s,
             "recuperabile": "status_url" in s and s["stato"] in IN_CORSO | {"completed"},
             "costo_definitiva": str(modelli.DEFINITIVA.costo("1080p", s["secondi"])) if lavori.ha_definitiva(s) else None,
-            "ritocchi": self._ritocchi(s), "ritmo_diverso": s.get("ritmo_diverso", False),
-            "marca": int(vista.stat().st_mtime * 1000) if vista.exists() else None,
         }
 
     def speso(self) -> Decimal:
@@ -114,6 +117,18 @@ class Officina:
             schede = [prima, *(lavori.duplica(prima, n) for n in nomi[1:])]
         self._avvia(schede, tetto)
         return nomi
+
+    def usa_spezzone(self, film: Film, sigla: str, dati: dict) -> str:
+        """Una versione fatta con un video dell'utente: pronta appena c'è l'anteprima, senza passare da Higgsfield."""
+        with self.blocco:
+            [nome] = self._nomi_liberi(f"{sigla[:6]}-{int(dati['da'])}-spezzone", 1)
+            scheda = lavori.prepara_spezzone(film, self.lavoro, dati, nome)
+            self.attivi[nome] = "anteprima"
+        self._in_sottofondo(self._segui, scheda)
+        return nome
+
+    def spezzoni_usati(self) -> set[str]:
+        return {s["spezzone"] for _, s in self._schede() if "spezzone" in s}
 
     def _nomi_liberi(self, base: str, quanti: int) -> list[str]:
         usati = {p.name for posto in (self.lavoro, self.lavoro / "cestino") if posto.exists() for p in posto.iterdir()}
@@ -167,7 +182,7 @@ class Officina:
         """All'avvio: riaggancia quello che Higgsfield sta ancora generando. Sono solo letture."""
         for scheda, s in list(self._schede()):
             da_seguire = "status_url" in s and s["stato"] in IN_CORSO
-            da_scaricare = s["stato"] == "completed" and not (scheda.parent / "generato.mp4").exists()
+            da_scaricare = s["stato"] == "completed" and not lavori.clip(scheda, s).exists()
             senza_vista = s["stato"] == "completed" and not (
                 (scheda.parent / "anteprima.mp4").exists() and s.get("vista") == self._ritocchi(s))
             if (da_seguire or da_scaricare) and self.pronta() or senza_vista and not da_scaricare:
@@ -178,7 +193,7 @@ class Officina:
         scheda = lavori.trova(self.lavoro, nome)
         s = lavori.leggi(scheda)
         ritocchi = normalizza(self._ritocchi(s) | dati, s["a"] - s["da"] + 1)
-        if not (scheda.parent / "generato.mp4").exists():
+        if not lavori.clip(scheda, s).exists():
             raise ErroreFilm("Questa versione non è ancora pronta.")
         with self.blocco:
             if nome in self.attivi:
@@ -237,8 +252,10 @@ class Officina:
     def _segui(self, scheda: Path):
         try:
             lavori.aggiorna(scheda, errore=None)
-            clip = scheda.parent / "generato.mp4"
+            clip = lavori.clip(scheda)
             if not clip.exists():
+                if lavori.leggi(scheda)["modo"] == lavori.SPEZZONE:
+                    raise ErroreFilm("Il video importato non c'è più nella cartella di lavoro.")
                 lavori.riprendi(scheda, self.api)
                 self.api.attendi(scheda, clip, massimo_s=6 * 3600, avviso=lambda _: None, ferma=self.chiusa)
             self.preparazione.submit(self.rifai_anteprima, scheda).result()

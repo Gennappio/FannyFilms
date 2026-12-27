@@ -29,14 +29,12 @@ export class Pannello {
     $("prompt").oninput = () => { this.#mostraPrezzo(); localStorage.setItem("prompt", $("prompt").value); };
     $("prompt").value = localStorage.getItem("prompt") ?? "";
     $("modulo").onsubmit = (e) => { e.preventDefault(); this.#genera(); };
-    $("esportazione").onsubmit = (e) => { e.preventDefault(); this.#esporta(); };
     window.addEventListener("focus", () => this.aggiorna());
   }
 
   carica(film) {
     this.film = film;
     this.versioni = [];
-    $("nome-file").value = `${film.nome} - modificato`;
     this.aggiorna();
   }
 
@@ -153,7 +151,7 @@ export class Pannello {
     const gruppi = Map.groupBy(dati.versioni, (v) => `${v.da}-${v.a}`), n = dati.versioni.length;
     $("tab-versioni").textContent = n ? `Versioni (${n})` : "Versioni";
     $("elenco-versioni").replaceChildren(...[...gruppi.values()].reverse().map((g) => this.#gruppo(g)));
-    if (!n) $("elenco-versioni").append(el("p", { className: "tenue", textContent: "Qui compariranno le clip generate per questo film." }));
+    if (!n) $("elenco-versioni").append(el("p", { className: "tenue", textContent: "Qui compariranno le clip generate e i tuoi video usati in questo film." }));
     $("speso").textContent = Number(dati.speso) ? `Speso finora in tutto: ${dollari(dati.speso)}` : "";
   }
 
@@ -174,7 +172,7 @@ export class Pannello {
       this.aggiorna();
     };
     const b = (testo, onclick, title = "") => el("button", { textContent: testo, onclick, title });
-    const azioni = [];
+    const azioni = [], sua = v.modo === "spezzone";
     if (v.stato === "pronta") azioni.push(b("Confronta", () => this.contesto.confronta(v.da, v.a, [v]), "Accanto all'originale, in sincrono"));
     if (v.stato === "pronta") {
       const usata = this.montaggio.includes(v.nome);
@@ -185,14 +183,15 @@ export class Pannello {
     if (v.stato === "errore" && v.recuperabile) azioni.push(b("Riprova", fai("riprendi"), "Non viene pagata di nuovo"));
     if (["errore", "preparata"].includes(v.stato) && v.mai_inviata) azioni.push(b(`Invia per ${dollari(v.costo)}`, fai("invia", { max_usd: v.costo })));
     if (v.definitiva && v.stato === "pronta") azioni.push(b(`In 1080p per ${dollari(v.costo_definitiva)}`, fai("definitiva", { max_usd: v.costo_definitiva }), "Lo stesso video a piena risoluzione"));
-    azioni.push(b("Riusa", () => this.riusa(v), "Riporta richiesta e punto nel modulo"));
+    if (sua) azioni.push(b("Cambia…", () => this.contesto.riusaSpezzone(v), "Riapre lo spezzone con le stesse scelte"));
+    else azioni.push(b("Riusa", () => this.riusa(v), "Riporta richiesta e punto nel modulo"));
     if (!(v.stato in ATTESE)) azioni.push(b("Elimina", fai("elimina"), "La sposta in lavoro/cestino"));
     const stato = v.stato in ATTESE ? el("p", { className: "attesa-testo", textContent: ATTESE[v.stato] })
       : v.errore ? el("p", { className: "errore", textContent: v.errore })
         : v.stato === "interrotta" ? el("p", { className: "errore", textContent: "Invio interrotto a metà: non è certo che sia arrivato." })
           : v.stato === "preparata" ? el("p", { textContent: "Preparata, mai inviata." }) : "";
     return el("article", { className: `versione${this.montaggio.includes(v.nome) ? " usata" : ""}` },
-      el("div", { className: "testa" }, el("strong", { textContent: `Versione ${v.numero}` }), el("span", { textContent: `${v.etichetta} ${v.risoluzione}, ${v.addebitata ? dollari(v.costo) : "non addebitata"}` })),
+      el("div", { className: "testa" }, el("strong", { textContent: `Versione ${v.numero}` }), el("span", { textContent: sua ? "il tuo video" : `${v.etichetta} ${v.risoluzione}, ${v.addebitata ? dollari(v.costo) : "non addebitata"}` })),
       el("p", { className: "prompt", textContent: v.prompt, title: v.prompt }), stato, el("div", { className: "azioni" }, ...azioni),
       v.marca ? this.#rifiniture(v) : "");
   }
@@ -226,15 +225,17 @@ export class Pannello {
   // --- montaggio ----------------------------------------------------------------------------------------------
 
   async #monta(dati) {
-    try {
-      const { tolte } = await invia(`/api/film/${this.film.id}/montaggio`, dati);
-      const nomi = this.versioni.filter((v) => tolte.includes(v.nome)).map((v) => `versione ${v.numero}`);
-      if (nomi.length) avvisa(`Ha preso il posto di: ${nomi.join(", ")}.`);
-    } catch (e) { avvisa(e.message); }
+    try { this.annunciaTolte((await invia(`/api/film/${this.film.id}/montaggio`, dati)).tolte); }
+    catch (e) { avvisa(e.message); }
     this.aggiorna();
   }
 
-  #disegnaMontaggio({ montaggio, versioni, esportazione: e }) {
+  annunciaTolte(tolte) {
+    const nomi = this.versioni.filter((v) => tolte.includes(v.nome)).map((v) => `versione ${v.numero}`);
+    if (nomi.length) avvisa(`Ha preso il posto di: ${nomi.join(", ")}.`, true);
+  }
+
+  #disegnaMontaggio({ montaggio, versioni }) {
     const usate = montaggio.map((n) => versioni.find((v) => v.nome === n)).filter(Boolean), { tempo } = this.contesto;
     $("tab-montaggio").textContent = usate.length ? `Montaggio (${usate.length})` : "Montaggio";
     $("elenco-montaggio").replaceChildren(...usate.map((v) => el("article", { className: "versione" },
@@ -243,32 +244,7 @@ export class Pannello {
       el("div", { className: "azioni" },
         el("button", { textContent: "Guarda", title: "Riproduce il punto con un po' di contesto", onclick: () => this.contesto.guarda(v) }),
         el("button", { textContent: "Togli", onclick: () => this.#monta({ togli: v.nome }) })))));
-    if (!usate.length) $("elenco-montaggio").append(el("p", { className: "tenue", textContent: "Nelle versioni pronte premi «Usa nel film»: le sostituzioni compariranno qui e nel player." }));
-    const inCorso = e?.stato === "in corso";
-    $("esportazione").hidden = !usate.length || inCorso;
-    $("stato-esportazione").replaceChildren(...this.#esito(e, inCorso));
-  }
-
-  #esito(e, inCorso) {
-    if (!e || e.stato === "annullata") return [];
-    if (e.stato === "errore") return [el("p", { className: "errore", textContent: e.errore })];
-    if (inCorso) {
-      const barra = el("progress", { value: e.avanzamento });
-      barra.setAttribute("aria-label", "Esportazione");
-      const mancano = e.avanzamento > 0.03 && e.trascorsi > 3 ? (e.trascorsi * (1 - e.avanzamento)) / e.avanzamento : null;
-      return [el("p", { textContent: e.file }), barra,
-        el("p", { className: "tenue", textContent: `${e.fase}, ${Math.round(e.avanzamento * 100)}%${mancano ? `, ancora circa ${this.contesto.durata(mancano)}` : ""}` }),
-        el("button", { textContent: "Annulla", onclick: (x) => { x.target.disabled = true; invia(`/api/film/${this.film.id}/esporta/annulla`).catch((y) => avvisa(y.message)); } })];
-    }
-    return [el("p", {}, el("strong", { textContent: e.file })),
-      el("p", { className: "tenue", textContent: `Pronto in ${this.contesto.durata(e.secondi)} e verificato: ${e.completa ? "fuori dalle parti sostituite somiglia all'originale, ricodificato." : "fuori dai punti toccati è identico all'originale."}` }),
-      e.nota ? el("p", { className: "tenue", textContent: `È stato ricodificato tutto il film. ${e.nota}` }) : "",
-      el("button", { textContent: "Mostra nel Finder", onclick: () => invia("/api/mostra", { file: e.file }).catch((x) => avvisa(x.message)) })];
-  }
-
-  async #esporta() {
-    try { await invia(`/api/film/${this.film.id}/esporta`, { nome: $("nome-file").value, completa: $("completa").checked }); }
-    catch (e) { avvisa(e.message); }
-    this.aggiorna();
+    if (!usate.length) $("elenco-montaggio").append(el("p", { className: "tenue", textContent: "Nelle versioni pronte premi «Usa nel film», oppure metti un tuo video dalla scheda Spezzoni: le sostituzioni compariranno qui e nel player." }));
+    $("nota-montaggio").hidden = !usate.length;
   }
 }

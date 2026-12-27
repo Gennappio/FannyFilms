@@ -2,10 +2,13 @@
 
 import json
 import re
+import shutil
 import socket
 import subprocess
 import threading
+import uuid
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +28,7 @@ from starlette.staticfiles import StaticFiles
 from .ff import ErroreFilm, ffmpeg
 from .film import PRECISO, Film
 from . import lavori
+from .formati import FORMATI, peso_stimato, tracce
 from .importa import ESTENSIONI, Importazione, impronta
 from .montatore import Montatore
 from .officina import Officina
@@ -37,32 +41,38 @@ class Archivio:
     def __init__(self, radice: Path, api=None):
         self.radice, self.lavoro = radice, radice / "lavoro"
         self.importazioni: dict[str, Importazione] = {}
+        self.coda_spezzoni = ThreadPoolExecutor(1, thread_name_prefix="spezzoni")
         self.blocco = threading.Lock()
         self.ffmpeg_insieme = threading.Semaphore(6)
         self.officina = Officina(self.lavoro, lambda p: Film.apri(p, self.lavoro / "cache"), api)
         self.montatore = Montatore(self.lavoro, self.officina)
 
-    def indice(self, id: str) -> dict:
-        file = self.lavoro / "film" / id / "indice.json"
+    def indice(self, id: str, raccolta="film") -> dict:
+        file = self.lavoro / raccolta / id / "indice.json"
         if not re.fullmatch(r"[0-9a-f]{16}", id) or not file.exists():
-            raise HTTPException(404, "Film non importato.")
+            raise HTTPException(404, "Film non importato." if raccolta == "film" else "Spezzone non trovato.")
         return json.loads(file.read_text())
+
+    def _indici(self, raccolta: str) -> list[tuple[float, dict]]:
+        """(quando, contenuto) degli indici già completi: quelli in preparazione stanno in cartelle .parziale."""
+        file = [c / "indice.json" for c in (self.lavoro / raccolta).glob("*") if not c.suffix]
+        return [(f.stat().st_mtime, json.loads(f.read_text())) for f in file if f.exists()]
 
     def elenco(self) -> list[dict]:
         """Film già importati, più i video trovati nella cartella del progetto e tra gli estratti."""
         film = {}
-        for file in (self.lavoro / "film").glob("*/indice.json"):
-            d = json.loads(file.read_text())
+        for _, d in self._indici("film"):
             if Path(d["percorso"]).is_file():
-                film[d["percorso"]] = {"id": d["id"], "nome": d["nome"], "percorso": d["percorso"], "importato": True,
-                                       "durata": d["frame"] * d["fps"][1] / d["fps"][0]}
+                p = d.get("origine", d["percorso"])
+                film[p] = {"id": d["id"], "nome": d["nome"], "percorso": p, "importato": True,
+                           "durata": d["frame"] * d["fps"][1] / d["fps"][0]}
         for file in [*self.radice.iterdir(), *self.lavoro.glob("*.mkv")]:
             if file.suffix.lower() in ESTENSIONI and file.is_file():
                 p = str(file.resolve())
                 if p not in film or film[p]["id"] != impronta(file.resolve()):
                     film[p] = {"id": impronta(file.resolve()), "nome": file.stem, "percorso": p, "importato": False}
         for id, i in self.importazioni.items():
-            if i.stato == "in corso" and str(i.percorso) in film:
+            if i.raccolta == "film" and i.stato == "in corso" and str(i.percorso) in film:
                 film[str(i.percorso)]["importazione"] = id
         return sorted(film.values(), key=lambda f: (not f["importato"], f["nome"].lower()))
 
@@ -72,15 +82,67 @@ class Archivio:
             corrente = self.importazioni.get(nuova.id)
             if corrente and corrente.stato == "in corso":
                 return corrente
-            if any(i.stato == "in corso" for i in self.importazioni.values()):
+            if any(i.stato == "in corso" and i.raccolta == "film" for i in self.importazioni.values()):
                 raise ErroreFilm("È già in corso un'altra importazione: aspetta che finisca o annullala.")
             self.importazioni[nuova.id] = nuova
         threading.Thread(target=nuova.esegui, daemon=True).start()
         return nuova
 
+    # --- spezzoni dell'utente ----------------------------------------------------------------------------------------
+
+    def spezzoni(self) -> list[dict]:
+        """Quelli pronti, dal più recente, preceduti da quelli che si stanno importando."""
+        pronti = []
+        for quando, d in self._indici("spezzoni"):
+            if Path(d["percorso"]).is_file():
+                pronti.append((quando, {k: d[k] for k in (
+                    "id", "nome", "frame", "fps", "larghezza", "altezza", "proporzioni", "miniature", "audio")}))
+        with self.blocco:
+            corso = [_stato(i) | {"nome": i.nome} for i in self.importazioni.values()
+                     if i.raccolta == "spezzoni" and i.stato in ("in corso", "errore")]
+        return corso + [d for _, d in sorted(pronti, key=lambda x: -x[0])]
+
+    def importa_spezzone(self, percorso: Path, nome: str | None = None, dopo=lambda: None) -> Importazione:
+        """Uno alla volta: gli altri aspettano il loro turno."""
+        nuova = Importazione(percorso, self.lavoro, "spezzoni", nome)
+        with self.blocco:
+            corrente = self.importazioni.get(f"spezzone-{nuova.id}")
+            if corrente and corrente.stato == "in corso":
+                return corrente
+            self.importazioni[f"spezzone-{nuova.id}"] = nuova
+        nuova.fase = "In attesa"
+
+        def lavora():
+            nuova.fase = ""
+            try:
+                nuova.esegui()
+            finally:
+                dopo()
+
+        self.coda_spezzoni.submit(lavora)
+        return nuova
+
+    def togli_spezzone(self, id: str):
+        """L'originale è rimasto dov'era: qui si toglie la copia dell'app, che comunque passa dal cestino."""
+        with self.blocco:
+            if i := self.importazioni.get(f"spezzone-{id}"):
+                i.annulla()
+                if i.stato != "pronto":  # non riuscito o ancora in corso: non c'è altro da togliere
+                    self.importazioni.pop(f"spezzone-{id}")
+                    return
+        d = self.indice(id, "spezzoni")
+        if id in self.officina.spezzoni_usati():
+            raise ErroreFilm("È usato da una versione: elimina prima quella, nella scheda Versioni.")
+        cestino = self.lavoro / "cestino" / f"spezzone-{id}-{uuid.uuid4().hex[:6]}"
+        cestino.mkdir(parents=True)
+        shutil.move(self.lavoro / "spezzoni" / id, cestino / "app")
+        shutil.move(d["percorso"], cestino / f"{d['nome']}{Path(d['percorso']).suffix}")
+        self.importazioni.pop(f"spezzone-{id}", None)
+
     def chiudi(self):
-        for i in self.importazioni.values():
+        for i in list(self.importazioni.values()):
             i.annulla()
+        self.coda_spezzoni.shutdown(cancel_futures=True)
         self.montatore.chiudi()
         self.officina.chiudi()
 
@@ -142,23 +204,75 @@ def crea_app(radice: Path, api=None) -> Starlette:
 
     async def scegli(r: Request):
         _stesso_sito(r)
-        return JSONResponse({"percorso": await run_in_threadpool(_finestra_scelta)})
+        cosa = str((await r.json()).get("cosa", "film")) if await r.body() else "film"
+        if cosa not in FINESTRE:
+            raise HTTPException(404, "Finestra sconosciuta.")
+        return JSONResponse({"percorsi": await run_in_threadpool(_finestra_scelta, cosa)})
 
     async def film(r: Request):
         d = archivio.indice(r.path_params["id"])
         d["originale_presente"] = Path(d["percorso"]).is_file()
         return JSONResponse(d)
 
-    async def copia(r: Request):
-        archivio.indice(r.path_params["id"])
-        return FileResponse(archivio.lavoro / "film" / r.path_params["id"] / "copia.mp4", headers=PER_SEMPRE)
+    def copia(raccolta: str):
+        async def risposta(r: Request):
+            archivio.indice(r.path_params["id"], raccolta)
+            return FileResponse(archivio.lavoro / raccolta / r.path_params["id"] / "copia.mp4", headers=PER_SEMPRE)
+        return risposta
 
-    async def foglio(r: Request):
-        archivio.indice(r.path_params["id"])
-        file = archivio.lavoro / "film" / r.path_params["id"] / f"foglio-{r.path_params['i']:05d}.jpg"
-        if not file.exists():
-            raise HTTPException(404, "Foglio inesistente.")
-        return FileResponse(file, headers=PER_SEMPRE)
+    def foglio(raccolta: str):
+        async def risposta(r: Request):
+            archivio.indice(r.path_params["id"], raccolta)
+            file = archivio.lavoro / raccolta / r.path_params["id"] / f"foglio-{r.path_params['i']:05d}.jpg"
+            if not file.exists():
+                raise HTTPException(404, "Foglio inesistente.")
+            return FileResponse(file, headers=PER_SEMPRE)
+        return risposta
+
+    async def spezzoni(r: Request):
+        if r.method == "GET":
+            return JSONResponse(await run_in_threadpool(archivio.spezzoni))
+        _stesso_sito(r)
+        percorsi = [Path(str(p)) for p in (await r.json())["percorsi"]]
+        nuovi = await run_in_threadpool(lambda: [archivio.importa_spezzone(p).id for p in percorsi])
+        return JSONResponse({"id": nuovi})
+
+    async def carica_spezzone(r: Request):
+        """Un file trascinato nella pagina: il browser ne manda il contenuto, perché non rivela dove si trova."""
+        _stesso_sito(r)
+        nome = Path(r.query_params["nome"]).name
+        if Path(nome).suffix.lower() not in ESTENSIONI:
+            raise ErroreFilm(f"«{nome}» non sembra un video.")
+        arrivo = archivio.lavoro / "arrivi" / uuid.uuid4().hex
+        arrivo.mkdir(parents=True)
+        file, preso = arrivo / f"video{Path(nome).suffix.lower()}", False
+        try:
+            with file.open("wb") as f:
+                async for pezzo in r.stream():
+                    await run_in_threadpool(f.write, pezzo)
+            i = await run_in_threadpool(lambda: archivio.importa_spezzone(
+                file, Path(nome).stem, dopo=lambda: shutil.rmtree(arrivo, ignore_errors=True)))
+            preso = True
+        finally:
+            if not preso:
+                shutil.rmtree(arrivo, ignore_errors=True)
+        return JSONResponse({"id": [i.id]})
+
+    async def togli_spezzone(r: Request):
+        _stesso_sito(r)
+        await run_in_threadpool(archivio.togli_spezzone, r.path_params["id"])
+        return JSONResponse({})
+
+    async def usa_spezzone(r: Request):
+        """Crea la versione e la mette subito nel film: a differenza di quelle generate, si sa già com'è."""
+        _stesso_sito(r)
+        dati, id = await r.json(), r.path_params["id"]
+
+        def usa():
+            film = archivio.film(id)
+            nome = officina.usa_spezzone(film, id, dati)
+            return {"nome": nome, "tolte": montatore.usa(id, film, nome)}
+        return JSONResponse(await run_in_threadpool(usa))
 
     def immagine(produci):
         async def risposta(r: Request):
@@ -170,7 +284,8 @@ def crea_app(radice: Path, api=None) -> Starlette:
         def leggi():
             id = r.path_params["id"]
             d, e = archivio.indice(id), montatore.esportazioni.get(id)
-            return {"montaggio": montatore.nomi(id), "esportazione": e and e.descrivi(), "versioni": officina.versioni(Path(d["percorso"])), "speso": str(officina.speso()),
+            return {"montaggio": montatore.nomi(id), "esportazione": e and e.descrivi(),
+                    "versioni": officina.versioni(Path(d["percorso"])), "speso": str(officina.speso()),
                     "credenziali": officina.pronta()}
         return JSONResponse(await run_in_threadpool(leggi))
 
@@ -208,11 +323,22 @@ def crea_app(radice: Path, api=None) -> Starlette:
         return JSONResponse({"tolte": await run_in_threadpool(
             lambda: montatore.usa(id, archivio.film(id), str(dati["usa"])))})
 
+    async def formati(r: Request):
+        """I formati per questo film: quanto peserà il file e che cosa non ci entra."""
+        def leggi():
+            film = archivio.film(r.path_params["id"])
+            return {"cartella": str(montatore.esportati), "mkv": film.percorso.suffix.lower() == ".mkv", "formati": [
+                {"nome": f.nome, "etichetta": f.etichetta, "estensione": f.estensione, "descrizione": f.descrizione,
+                 "ricodifica": f.ricodifica, "peso": peso_stimato(film, f),
+                 "escluse": sorted(set(tracce(film, f)[1]))} for f in FORMATI.values()]}
+        return JSONResponse(await run_in_threadpool(leggi))
+
     async def esporta(r: Request):
         _stesso_sito(r)
         dati, id = await r.json(), r.path_params["id"]
-        e = await run_in_threadpool(lambda: montatore.esporta(id, archivio.film(id), str(dati["nome"]).strip(),
-                                                            bool(dati.get("completa"))))
+        e = await run_in_threadpool(lambda: montatore.esporta(
+            id, archivio.film(id), str(dati["nome"]).strip(), str(dati.get("formato", "mkv")), dati.get("cartella"),
+            bool(dati.get("completa"))))
         return JSONResponse(e.descrivi())
 
     async def ferma_esportazione(r: Request):
@@ -222,10 +348,11 @@ def crea_app(radice: Path, api=None) -> Starlette:
         return JSONResponse({})
 
     async def mostra(r: Request):
-        """Apre il Finder su un film esportato."""
+        """Apre il Finder sull'ultimo file esportato da questo film."""
         _stesso_sito(r)
-        file = montatore.esportati / Path(str((await r.json())["file"])).name
-        if not file.is_file():
+        e = montatore.esportazioni.get(r.path_params["id"])
+        file = e and e.uscita
+        if not file or e.stato != "pronta" or not file.is_file():
             raise ErroreFilm("Il file non c'è più.")
         await run_in_threadpool(subprocess.run, ["open", "-R", str(file)])
         return JSONResponse({})
@@ -260,8 +387,8 @@ def crea_app(radice: Path, api=None) -> Starlette:
             Route("/api/importazioni/{id}", stato),
             Route("/api/importazioni/{id}", annulla, methods=["DELETE"]),
             Route("/api/film/{id}", film),
-            Route("/api/film/{id}/copia.mp4", copia),
-            Route("/api/film/{id}/fogli/{i:int}.jpg", foglio),
+            Route("/api/film/{id}/copia.mp4", copia("film")),
+            Route("/api/film/{id}/fogli/{i:int}.jpg", foglio("film")),
             Route("/api/film/{id}/miniature/{n:int}.jpg", immagine(archivio.miniatura)),
             Route("/api/film/{id}/originali/{n:int}.jpg", immagine(archivio.originale)),
             Route("/api/film/{id}/versioni", versioni),
@@ -270,7 +397,14 @@ def crea_app(radice: Path, api=None) -> Starlette:
             Route("/api/film/{id}/montaggio", montaggio, methods=["POST"]),
             Route("/api/film/{id}/esporta", esporta, methods=["POST"]),
             Route("/api/film/{id}/esporta/annulla", ferma_esportazione, methods=["POST"]),
-            Route("/api/mostra", mostra, methods=["POST"]),
+            Route("/api/film/{id}/esporta/mostra", mostra, methods=["POST"]),
+            Route("/api/film/{id}/formati", formati),
+            Route("/api/film/{id}/spezzone", usa_spezzone, methods=["POST"]),
+            Route("/api/spezzoni", spezzoni, methods=["GET", "POST"]),
+            Route("/api/spezzoni/carica", carica_spezzone, methods=["POST"]),
+            Route("/api/spezzoni/{id}", togli_spezzone, methods=["DELETE"]),
+            Route("/api/spezzoni/{id}/copia.mp4", copia("spezzoni")),
+            Route("/api/spezzoni/{id}/fogli/{i:int}.jpg", foglio("spezzoni")),
             Route("/api/versioni/{nome}/anteprima.mp4", vista_versione),
             Route("/api/versioni/{nome}/{azione}", azione_versione, methods=["POST"]),
             Mount("/web", StaticFiles(directory=PAGINE)),
@@ -284,7 +418,7 @@ def crea_app(radice: Path, api=None) -> Starlette:
 
 
 def _stato(i: Importazione) -> dict:
-    return {"id": i.id, "stato": i.stato, "avanzamento": round(i.avanzamento, 3), "errore": i.errore}
+    return {"id": i.id, "stato": i.stato, "avanzamento": round(i.avanzamento, 3), "errore": i.errore, "fase": i.fase}
 
 
 def _stesso_sito(r: Request):
@@ -294,14 +428,22 @@ def _stesso_sito(r: Request):
         raise HTTPException(403, "Richiesta da un altro sito.")
 
 
-def _finestra_scelta() -> str | None:
-    """Finestra di macOS per scegliere il file: il browser non rivela il percorso di un file scelto."""
+FINESTRE = {
+    "film": 'choose file with prompt "Scegli il film da importare"',
+    "spezzoni": 'choose file with prompt "Scegli uno o più video da usare nel film" with multiple selections allowed',
+    "cartella": 'choose folder with prompt "Dove salvo il film?"',
+}
+
+
+def _finestra_scelta(cosa: str) -> list[str]:
+    """Finestra di macOS per scegliere: il browser non rivela il percorso di un file scelto. Vuoto se si annulla."""
     p = subprocess.run(
-        ["osascript", "-e", "activate", "-e",
-         'POSIX path of (choose file with prompt "Scegli il film da importare")'], capture_output=True, text=True)
+        ["osascript", "-e", "activate", "-e", f"set scelti to ({FINESTRE[cosa]}) as list", "-e", 'set righe to ""',
+         "-e", "repeat with x in scelti", "-e", "set righe to righe & POSIX path of x & linefeed", "-e", "end repeat",
+         "-e", "righe"], capture_output=True, text=True)
     if p.returncode and "-128" not in p.stderr:  # -128: l'utente ha premuto Annulla
         raise ErroreFilm(f"Non riesco ad aprire la finestra di scelta: {p.stderr.strip()}")
-    return p.stdout.strip() or None
+    return [r for r in p.stdout.splitlines() if r]
 
 
 def _gia_aperto(indirizzo: str, porta: int) -> bool:

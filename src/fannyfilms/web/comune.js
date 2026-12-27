@@ -17,7 +17,15 @@ export function invia(indirizzo, dati = {}) {
   return api(indirizzo, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(dati) });
 }
 
-export function avvisa(testo) {
+export function durata(s) {
+  const m = Math.floor(s / 60);
+  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : m ? `${m} min ${Math.round(s % 60)} s` : `${s < 10 && s % 1 ? s.toLocaleString("it", { maximumFractionDigits: 1 }) : Math.round(s)} s`;
+}
+
+export function avvisa(testo, buono = false) {
+  // Una finestra aperta coprirebbe l'avviso: lo si sposta lì dentro.
+  (document.querySelector("dialog[open]") ?? document.body).append($("avviso"));
+  $("avviso").classList.toggle("buono", buono);
   $("avviso").textContent = testo;
   $("avviso").hidden = false;
   clearTimeout(avvisa.timer);

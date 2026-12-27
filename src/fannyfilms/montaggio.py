@@ -9,7 +9,8 @@ import numpy as np
 from PIL import Image
 
 from .ff import ErroreFilm, Seguito, ffmpeg, ffprobe_json
-from .film import PRECISO, Film, Riquadro, matrice_colore
+from .film import PRECISO, Film, Riquadro, frequenza, matrice_colore
+from .formati import MKV, Formato, Voce, codifica, mappa, passo_esatto, tracce
 
 SOVRAPPOSIZIONE = {"yuv420p": "yuv420", "yuv420p10le": "yuv420p10", "yuv422p": "yuv422", "yuv422p10le": "yuv422p10"}
 
@@ -22,18 +23,29 @@ class Toppa:
     riquadro: Riquadro
 
 
-def misura(clip: Path) -> dict:
-    v = ffprobe_json("-count_frames", "-show_streams", clip)["streams"]
+@dataclass(frozen=True)
+class Pezzo:
+    """La parte da usare di un video dell'utente: i frame da 'inizio' a 'fine', compresi."""
+
+    video: Film
+    inizio: int
+    fine: int
+    intero: bool = False  # l'immagine entra tutta, con bande nere se serve, invece di riempire il riquadro
+
+
+def misura(clip: Path, frame: int | None = None) -> dict:
+    """Se il numero di frame è già noto si evita di decodificare tutto per contarli."""
+    v = ffprobe_json(*(["-count_frames"] if frame is None else []), "-show_streams", clip)["streams"]
     audio = any(s["codec_type"] == "audio" for s in v)
-    v = next(s for s in v if s["codec_type"] == "video")
-    return {"larghezza": v["width"], "altezza": v["height"], "fps": Fraction(v["avg_frame_rate"]),
-            "frame": int(v["nb_read_frames"]), "codec": v["codec_name"], "pix_fmt": v["pix_fmt"],
+    v = next(s for s in v if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic"))
+    return {"larghezza": v["width"], "altezza": v["height"], "fps": frequenza(v),
+            "frame": frame or int(v["nb_read_frames"]), "codec": v["codec_name"], "pix_fmt": v["pix_fmt"],
             "matrice": v.get("color_space", "non dichiarata"),
             "gamma": "pc" if v.get("color_range") == "pc" else "tv", "audio": audio}
 
 
 def adatta(clip: Path, film: Film, a: int, b: int, r: Riquadro, uscita: Path, agli_estremi: bool,
-           fluido=False) -> tuple[Toppa, dict]:
+           fluido=False, pezzo: Pezzo | None = None) -> tuple[Toppa, dict]:
     """Produce una toppa senza perdita con esattamente i frame dell'intervallo.
 
     agli_estremi=True: primo e ultimo frame della clip cadono sul primo e sull'ultimo dell'intervallo
@@ -41,10 +53,10 @@ def adatta(clip: Path, film: Film, a: int, b: int, r: Riquadro, uscita: Path, ag
     fluido=True: se il ritmo della clip è diverso da quello del film, costruisce i frame intermedi seguendo il
     movimento, invece di scegliere ogni volta il frame più vicino.
     """
-    n, m = film.controlla_intervallo(a, b), misura(clip)
+    n, m = film.controlla_intervallo(a, b), misura(clip, pezzo and pezzo.fine - pezzo.inizio + 1)
     fps, g = float(film.fps), m["frame"]
-    if g < 2:
-        raise ErroreFilm("La clip generata ha meno di due frame.")
+    if g < 2 <= n:
+        raise ErroreFilm("La clip ha meno di due frame.")
     quasi_uguali = abs(float(m["fps"]) / fps - 1) < 0.005  # 24 contro 23,976: un frame per un frame
     passo = 1 / fps if quasi_uguali else 1 / float(m["fps"])
     if agli_estremi and n > 1 and g != n:
@@ -58,22 +70,35 @@ def adatta(clip: Path, film: Film, a: int, b: int, r: Riquadro, uscita: Path, ag
     else:
         cadenza = f"fps={film.fps}:round=near"
 
-    # Taglia la clip alle proporzioni del riquadro, poi la porta alla dimensione esatta.
-    obiettivo = float(r.w * film.sar / r.h)
+    # Taglia la clip alle proporzioni del riquadro, poi la porta alla dimensione esatta. Le proporzioni sono in pixel
+    # della clip, che possono non essere quadrati.
+    obiettivo = float(r.w * film.sar / r.h / (pezzo.video.sar if pezzo else 1))
     w, h = m["larghezza"], m["altezza"]
-    cw, ch = (int(h * obiettivo) & ~1, h) if w / h > obiettivo else (w, int(w / obiettivo) & ~1)
-    cw, ch = min(cw, w), min(ch, h)
+    cw, ch, lw, lh, bande = w, h, r.w, r.h, ""
+    if pezzo and pezzo.intero:
+        lw, lh = (r.w, _pari(r.h * obiettivo / (w / h))) if w / h > obiettivo else (_pari(r.w * w / h / obiettivo), r.h)
+        lw, lh = min(lw, r.w), min(lh, r.h)
+        bande = f",pad={r.w}:{r.h}:{(r.w - lw) // 4 * 2}:{(r.h - lh) // 4 * 2}:black"
+    else:
+        cw, ch = (int(h * obiettivo) & ~1, h) if w / h > obiettivo else (w, int(w / obiettivo) & ~1)
+        cw, ch = min(cw, w), min(ch, h)
     m["immagine_tagliata_%"] = round(100 * (1 - cw * ch / (w * h)), 1)
-    matrice = matrice_colore(m["matrice"], w, h)
-    ffmpeg("-i", clip, "-map", "0:v:0", "-an", "-vf",
+    matrice, ingresso, parte = matrice_colore(m["matrice"], w, h), ["-i", clip], ""
+    if pezzo:
+        ingresso, parte = ["-ss", f"{pezzo.video.seek(pezzo.inizio):.6f}", "-i", clip], f"trim=end_frame={g},"
+    ffmpeg(*ingresso, "-map", "0:V:0", "-an", "-vf",
            # tpad prima della cadenza: altrimenti si perde l'ultimo frame della clip.
-           f"crop={cw}:{ch},tpad=stop_mode=clone:stop=-1,settb=1/1000000,setpts=N*{passo * 1e6:.6f},{cadenza},"
-           f"scale={r.w}:{r.h}:{PRECISO}:in_color_matrix={matrice}:in_range={m['gamma']}:"
-           f"out_color_matrix={film.matrice}:out_range={film.gamma},format={film.pix_fmt},setsar=1",
+           f"{parte}crop={cw}:{ch},tpad=stop_mode=clone:stop=-1,settb=1/1000000,setpts=N*{passo * 1e6:.6f},{cadenza},"
+           f"scale={lw}:{lh}:{PRECISO}:in_color_matrix={matrice}:in_range={m['gamma']}:"
+           f"out_color_matrix={film.matrice}:out_range={film.gamma},format={film.pix_fmt}{bande},setsar=1",
            "-frames:v", n, "-c:v", "ffv1", uscita)
     if (reali := misura(uscita)["frame"]) != n:
         raise ErroreFilm(f"La toppa ha {reali} frame invece di {n}.")
     return Toppa(a, b, uscita, r), m
+
+
+def _pari(x: float) -> int:
+    return max(2, round(x / 2) * 2)
 
 
 def anteprima(film: Film, toppa: Toppa, uscita: Path) -> Path:
@@ -126,72 +151,143 @@ def codifica_video(film: Film, traccia: int, gop_chiusi=False) -> list:
         codec = [f"-c:{traccia}", "libx265", "-crf", 15, "-preset", "medium", "-x265-params", "log-level=error" + extra]
     else:
         codec = [f"-c:{traccia}", "libx264", "-crf", 14, "-preset", "medium"]
+    return [*codec, "-pix_fmt", film.pix_fmt]
+
+
+def etichette_uscita(film: Film) -> list:
     nomi = {"color_range": "-color_range", "color_space": "-colorspace",
             "color_primaries": "-color_primaries", "color_transfer": "-color_trc"}
-    return [*codec, "-pix_fmt", film.pix_fmt, *(x for k, v in film.colore.items() if v != "unknown" for x in (nomi[k], v))]
+    return [x for k, v in film.colore.items() if v != "unknown" for x in (nomi[k], v)]
 
 
-def _tracce(film: Film, video: str) -> list:
-    """Tutte le tracce nell'ordine originale, con quella video sostituita."""
-    mappe = [x for i in range(len(film.tracce)) for x in ("-map", video if i == film.indice_video else f"0:{i}")]
-    # Un'impostazione per traccia: basta indicarne una perché ffmpeg smetta di copiare le altre.
-    dati = [x for i in range(len(film.tracce)) for x in (f"-map_metadata:s:{i}", f"0:s:{i}")]
-    return [*mappe, "-map_metadata", 0, *dati, "-map_chapters", 0, "-c", "copy"]
+def _posto_video(voci: list[Voce]) -> int:
+    return next(k for k, v in enumerate(voci) if v.tipo == "video")
 
 
-def inserisci(film: Film, toppe: list[Toppa], uscita: Path, seguito: Seguito | None = None, fino_a=1.0) -> Path:
-    """Ricodifica tutto il video con le toppe sovrapposte; le altre tracce sono copiate."""
+def inserisci(film: Film, toppe: list[Toppa], uscita: Path, seguito: Seguito | None = None, fino_a=1.0,
+              formato: Formato = MKV) -> Path:
+    """Ricodifica tutto il video con le toppe sovrapposte; le altre tracce sono copiate, se il formato le accetta."""
     controlla_toppe(film, toppe)
+    voci = tracce(film, formato)[0]
     ingressi, filtri, video = filtri_toppe(film, toppe)
-    k = film.indice_video
+    k, tempi = _posto_video(voci), ["-enc_time_base:v", "demux"]
+    if formato is not MKV and passo_esatto(film):
+        # Istanti esatti invece che al millesimo: i programmi di montaggio vogliono una frequenza costante.
+        num, den = film.fps.as_integer_ratio()
+        inizio = round((film.tempi[0] - film.inizio_contenitore) * num)
+        # Ogni frame va al suo posto sulla griglia: contarli in fila chiuderebbe gli eventuali buchi.
+        filtri.append(f"{video}settb=1/{num},setpts=round((PTS-STARTPTS)/{den})*{den}+{inizio}[esatti]")
+        video, tempi = "[esatti]", ["-enc_time_base:v", "filter", "-video_track_timescale", num]
     (seguito or Seguito()).ffmpeg(
-        "-i", film.percorso, *ingressi, "-filter_complex", ";".join(filtri), *_tracce(film, video),
-        *codifica_video(film, k), f"-fps_mode:{k}", "passthrough", f"-enc_time_base:{k}", "demux", uscita,
+        "-i", film.percorso, *ingressi, *(["-filter_complex", ";".join(filtri)] if filtri else []),
+        *mappa(voci, video if filtri else "0:V:0"), *(codifica(formato, k) or codifica_video(film, k)),
+        *etichette_uscita(film), f"-fps_mode:{k}", "passthrough", *tempi, *_chiusura(formato), uscita,
         frame=len(film.tempi), a=fino_a)
     return uscita
 
 
+def _chiusura(formato: Formato) -> list:
+    # Con un'altra sigla (quella che ffmpeg sceglie per i MOV) macOS non riconosce i sottotitoli.
+    return [] if formato is MKV else ["-tag:s", "tx3g", "-movflags", "+faststart"]
+
+
 def accorpa(film: Film, video: Path, uscita: Path, seguito: Seguito, da: float, a: float):
     """Il film originale con un'altra traccia video già compressa, senza ricodificare nulla."""
+    voci = tracce(film)[0]
     # -copyts: altrimenti ogni ingresso verrebbe riportato a zero per conto suo, sfasando video e audio.
-    seguito.ffmpeg("-copyts", "-i", film.percorso, "-i", video, *_tracce(film, "1:v:0"),
-                   f"-disposition:{film.indice_video}", "default", uscita, frame=len(film.tempi), da=da, a=a)
+    seguito.ffmpeg("-copyts", "-i", film.percorso, "-i", video, *mappa(voci, "1:v:0"),
+                   f"-disposition:{_posto_video(voci)}", "default", uscita, frame=len(film.tempi), da=da, a=a)
+
+
+def cambia_contenitore(film: Film, uscita: Path, formato: Formato, seguito: Seguito | None = None, da=0.0,
+                       a=1.0) -> list[Voce]:
+    """Lo stesso video compresso in un altro tipo di file."""
+    voci, extra = tracce(film, formato)[0], []
+    k = _posto_video(voci)
+    if formato is not MKV:
+        # Il nome con cui i programmi Apple riconoscono l'HEVC.
+        extra = [f"-tag:{k}", "hvc1"] if film.codec == "hevc" else []
+        if passo_esatto(film):
+            num, den = film.fps.as_integer_ratio()
+            esatto = "round(({0}-STARTPTS)*TB*%d/%d)*%d+round(STARTPTS*TB*%d)" % (num, den, den, num)
+            extra += [f"-bsf:{k}", f"setts=time_base=1/{num}:pts={esatto.format('PTS')}:dts={esatto.format('DTS')}",
+                      "-video_track_timescale", num]
+    (seguito or Seguito()).ffmpeg("-i", film.percorso, *mappa(voci, "0:V:0"), *extra, *_chiusura(formato), uscita,
+                                  frame=len(film.tempi), da=da, a=a)
+    return voci
+
+
+def verifica_contenitore(film: Film, nuovo: Film, voci: list[Voce]) -> dict:
+    """Dopo un cambio di contenitore i dati compressi del video devono essere gli stessi, byte per byte."""
+    esito = controlla_contenitore(film, nuovo, voci)
+    prima, dopo = (_pacchetti(f, [f.indice_video])[0] for f in (film, nuovo))
+    esito["video_identico"] = [x[1] for x in prima] == [x[1] for x in dopo]
+    esito["ok"] = contenitore_ok(esito) and esito["video_identico"]
+    return esito
 
 
 def verifica(film: Film, nuovo: Film, toppe: list[Toppa], cartella: Path, seguito: Seguito | None = None,
-             da=0.0) -> dict:
-    """Confronta l'MKV nuovo con l'originale."""
-    esito = {}
-    esito |= controlla_contenitore(film, nuovo)
-    ssim = _ssim(film.percorso, nuovo.percorso, cartella / "ssim.txt", seguito or Seguito(), da, len(film.tempi))
+             da=0.0, a=1.0, formato: Formato = MKV) -> dict:
+    """Confronta il file nuovo con l'originale."""
+    esito = controlla_contenitore(film, nuovo, tracce(film, formato)[0])
+    ssim = _ssim(film.percorso, nuovo.percorso, cartella / "ssim.txt", seguito or Seguito(), da, a, len(film.tempi))
     if len(ssim) != len(film.tempi):
         raise ErroreFilm("Il nuovo file non si decodifica per intero.")
     toccati = np.zeros(len(ssim), bool)
     for t in toppe:
         toccati[t.a: t.b + 1] = True
     esito["somiglianza_minima_fuori"] = round(float(ssim[~toccati].min()), 4) if (~toccati).any() else None
-    esito["somiglianza_media_dentro"] = round(float(ssim[toccati].mean()), 4)
-    esito["ok"] = contenitore_ok(esito) and (esito["somiglianza_minima_fuori"] or 1) > 0.95
+    esito["somiglianza_media_dentro"] = round(float(ssim[toccati].mean()), 4) if toppe else None
+    # Una compressione più leggera cambia un po' ogni frame; un frame fuori posto scende comunque molto più in basso.
+    esito["ok"] = contenitore_ok(esito) and (esito["somiglianza_minima_fuori"] or 1) > (0.9 if formato.ricodifica else 0.95)
     return esito
 
 
-def controlla_contenitore(film: Film, nuovo: Film) -> dict:
-    """Tutto quello che si può confrontare senza decodificare il video."""
+def controlla_contenitore(film: Film, nuovo: Film, voci: list[Voce] | None = None) -> dict:
+    """Tutto quello che si può confrontare senza decodificare il video. 'voci' sono le tracce che ci si aspetta."""
+    voci = tracce(film)[0] if voci is None else voci
     esito = {"frame_uguali": len(film.tempi) == len(nuovo.tempi)}
-    zero_a, zero_b = film.inizio_contenitore, nuovo.inizio_contenitore
+    # Istanti contati dal primo frame: spostare tutte le tracce insieme non cambia nulla per chi guarda.
+    zero_a, zero_b = film.tempi[0], nuovo.tempi[0]
     scarto = max((abs((x - zero_a) - (y - zero_b)) for x, y in zip(film.tempi, nuovo.tempi)), default=0)
     esito["scarto_tempi_ms"] = round(scarto * 1000, 2)
-    esito["tracce_uguali"] = [t[0::2] for t in film.tracce] == [t[0::2] for t in nuovo.tracce]
-    with ThreadPoolExecutor(2) as due:
-        prima, dopo = due.map(_impronta, (film, nuovo))
-    esito["audio_sottotitoli_identici"] = prima == dopo
-    # Tempi relativi all'inizio del contenitore: ffmpeg può spostare tutte le tracce insieme di pochi ms.
-    # Un capitolo che comincia prima del primo frame viene riportato all'inizio.
-    c1, c2 = ([(max(0.0, float(c["start_time"]) - f.inizio_contenitore), c.get("tags", {}).get("title")) for c in
-               ffprobe_json("-show_chapters", f.percorso)["chapters"]] for f in (film, nuovo))
+    # In MP4 e MOV i capitoli e il timecode stanno in tracce loro, di tipo "data".
+    nuove = [i for i, t in enumerate(nuovo.tracce) if t[0] != "data"]
+    esito["tracce_uguali"] = len(nuove) == len(voci) and all(
+        nuovo.tracce[i][0] == v.tipo and _stessa_lingua(film.tracce[v.i][2], nuovo.tracce[i][2])
+        for i, v in zip(nuove, voci))
+    if esito["tracce_uguali"]:
+        coppie = [(v, i) for v, i in zip(voci, nuove) if v.tipo in ("audio", "subtitle")]
+        with ThreadPoolExecutor(2) as due:
+            prima, dopo = due.map(_pacchetti, (film, nuovo), ([v.i for v, _ in coppie], [i for _, i in coppie]))
+        esito["audio_sottotitoli_identici"] = all(
+            _stessi(x, y, zero_a, zero_b) if v.copiata else v.tipo != "audio" or _stessa_durata(x, y, zero_a, zero_b)
+            for (v, _), x, y in zip(coppie, prima, dopo))
+    else:
+        esito["audio_sottotitoli_identici"] = False
+    # Un capitolo che comincia prima del file vale come se partisse con lui; in MP4 il primo parte sempre da lì.
+    c1, c2 = ([(max(float(c["start_time"]), f.inizio_contenitore) - zero, c.get("tags", {}).get("title")) for c in
+               ffprobe_json("-show_chapters", f.percorso)["chapters"]] for f, zero in ((film, zero_a), (nuovo, zero_b)))
+    tolleranza = 0.002 if nuovo.da_mkv and film.da_mkv else 0.1
     esito["capitoli_uguali"] = len(c1) == len(c2) and all(
-        abs(x[0] - y[0]) <= 0.002 and x[1] == y[1] for x, y in zip(c1, c2))
+        (abs(x[0] - y[0]) <= tolleranza or not nuovo.da_mkv and k == 0) and x[1] == y[1]
+        for k, (x, y) in enumerate(zip(c1, c2)))
     return esito
+
+
+def _stessa_lingua(prima: str, dopo: str) -> bool:
+    return prima == dopo or dopo in ("-", "und")  # MP4 accetta solo le sigle di tre lettere
+
+
+def _stessi(x: list, y: list, zero_x: float, zero_y: float) -> bool:
+    return len(x) == len(y) and all(
+        p[1] == q[1] and abs((p[0] - zero_x) - (q[0] - zero_y)) < 0.0025 for p, q in zip(x, y))
+
+
+def _stessa_durata(x: list, y: list, zero_x: float, zero_y: float) -> bool:
+    """Per l'audio convertito: comincia e finisce dove cominciava e finiva quello del film."""
+    return bool(x) == bool(y) and (not x or all(
+        abs((p[0] - zero_x) - (q[0] - zero_y)) < 0.25 for p, q in ((x[0], y[0]), (x[-1], y[-1]))))
 
 
 def contenitore_ok(esito: dict) -> bool:
@@ -199,17 +295,27 @@ def contenitore_ok(esito: dict) -> bool:
         esito[k] for k in ("frame_uguali", "tracce_uguali", "audio_sottotitoli_identici", "capitoli_uguali"))
 
 
-def _impronta(f: Film) -> list[str]:
-    """Pacchetti (istante e contenuto) di audio e sottotitoli."""
-    if not any(t[0] in ("audio", "subtitle") for t in f.tracce):
+def _pacchetti(f: Film, indici: list[int]) -> list[list[tuple[float, str]]]:
+    """Istante e impronta di ogni pacchetto compresso, traccia per traccia."""
+    if not indici:
         return []
-    testo = ffmpeg("-i", f.percorso, "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-f", "framehash", "-hash", "md5", "-")
-    return [r for r in testo.decode().splitlines() if r and not r.startswith("#")]
+    testo = ffmpeg("-copyts", "-i", f.percorso, *(x for i in indici for x in ("-map", f"0:{i}")), "-c", "copy",
+                   "-f", "framehash", "-hash", "md5", "-").decode()
+    basi, esito = {}, [[] for _ in indici]
+    for riga in testo.splitlines():
+        if riga.startswith("#tb "):
+            k, base = riga[4:].split(": ")
+            basi[int(k)] = Fraction(base)
+        elif riga and not riga.startswith("#"):
+            k, _, pts, _, _, md5 = (x.strip() for x in riga.split(",")[:6])
+            esito[int(k)].append((float(int(pts) * basi[int(k)]), md5))
+    return esito
 
 
-def _ssim(x: Path, y: Path, file: Path, seguito: Seguito, da: float, frame: int) -> np.ndarray:
-    seguito.ffmpeg("-i", x, "-i", y, "-lavfi", f"[0:V:0][1:V:0]ssim=stats_file={file.name}", "-f", "null", "-",
-           cartella=file.parent, frame=frame, da=da)
+def _ssim(x: Path, y: Path, file: Path, seguito: Seguito, da: float, a: float, frame: int) -> np.ndarray:
+    seguito.ffmpeg("-i", x, "-i", y, "-lavfi", "[0:V:0]settb=1/1000,setpts=N[x];[1:V:0]settb=1/1000,setpts=N[y];"
+                   f"[x][y]ssim=stats_file={file.name}", "-f", "null", "-",
+           cartella=file.parent, frame=frame, da=da, a=a)
     return np.array([float(r.split("All:")[1].split()[0]) for r in file.read_text().splitlines()])
 
 

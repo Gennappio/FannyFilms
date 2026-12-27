@@ -16,6 +16,8 @@ from .ff import ErroreFilm, ffmpeg, ffprobe_json
 # La conversione veloce di ffmpeg scurisce di circa 1,5 livelli su 255 a ogni passaggio: serve quella precisa.
 PRECISO = "flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp"
 ALTEZZA_COPIA = 540
+HDR = ("smpte2084", "arib-std-b67")
+FREQUENZE = [Fraction(x) for x in ("24000/1001", 24, 25, "30000/1001", 30, 48, 50, "60000/1001", 60, "120000/1001", 120)]
 MATRICI = {"bt709": "bt709", "smpte170m": "bt601", "bt470bg": "bt601", "bt2020nc": "bt2020"}
 
 
@@ -24,6 +26,30 @@ def matrice_colore(dichiarata: str | None, larghezza: int, altezza: int) -> str:
     if dichiarata in MATRICI:
         return MATRICI[dichiarata]
     return "bt709" if altezza >= 720 or larghezza >= 1280 else "bt601"
+
+
+def frequenza(v: dict) -> Fraction:
+    """Fotogrammi al secondo di una traccia. Negli MP4 si ricava dalla durata e può uscirne 23,97598: se è a un soffio
+    da una frequenza standard, è quella."""
+    for chiave in ("avg_frame_rate", "r_frame_rate"):
+        if not v.get(chiave, "0/0").startswith("0") and not v[chiave].endswith("/0"):
+            letta = Fraction(v[chiave])
+            vicina = min(FREQUENZE, key=lambda s: abs(s - letta))
+            return vicina if abs(vicina / letta - 1) < 0.0006 else letta
+    raise ErroreFilm("Il file non dichiara la frequenza dei fotogrammi.")
+
+
+def leggi_tracce(info: dict) -> tuple:
+    """(tipo, codec, lingua, canali) di ogni traccia."""
+    return tuple(("copertina" if s.get("disposition", {}).get("attached_pic") else s["codec_type"], s.get("codec_name", "?"),
+                  s.get("tags", {}).get("language", "-"), s.get("channels", 0)) for s in info["streams"])
+
+
+def traccia_video(info: dict) -> dict:
+    for s in info["streams"]:
+        if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic"):
+            return s
+    raise ErroreFilm("Il file non contiene una traccia video.")
 
 
 @dataclass(frozen=True)
@@ -53,7 +79,8 @@ class Film:
     inizio_contenitore: float
     colore: dict
     tempi: tuple  # istante (s) di ogni frame decodificato, in ordine di visione
-    tracce: tuple  # (tipo, codec, lingua) per ogni traccia
+    tracce: tuple  # (tipo, codec, lingua, canali) per ogni traccia
+    da_mkv: bool = True
 
     @classmethod
     def apri(cls, percorso, cartella_cache: Path, tempi: tuple | None = None) -> "Film":
@@ -61,19 +88,11 @@ class Film:
         if not percorso.is_file():
             raise ErroreFilm(f"File non trovato: {percorso}")
         info = ffprobe_json("-show_streams", "-show_format", percorso)
-        video = [
-            s for s in info["streams"]
-            if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
-        ]
-        if not video:
-            raise ErroreFilm("Il file non contiene una traccia video.")
-        v = video[0]
-        if v.get("color_transfer") in ("smpte2084", "arib-std-b67"):
-            raise ErroreFilm(
-                "Questo film è in HDR. La prova gestisce solo SDR: serve prima una conversione dei colori dedicata."
-            )
+        v = traccia_video(info)
+        if v.get("color_transfer") in HDR:
+            raise ErroreFilm("Questo film è in HDR: importalo dall'app, che ne prepara una copia adatta.")
         if v.get("field_order", "progressive") not in ("progressive", "unknown"):
-            raise ErroreFilm("Il video è interlacciato: va prima deinterlacciato.")
+            raise ErroreFilm("Il video è interlacciato: importalo dall'app, che ne prepara una copia adatta.")
         sar = v.get("sample_aspect_ratio", "1:1")
         sar = Fraction(1) if sar.startswith("0") else Fraction(sar.replace(":", "/"))
         return cls(
@@ -83,15 +102,13 @@ class Film:
             larghezza=v["width"],
             altezza=v["height"],
             pix_fmt=v["pix_fmt"],
-            fps=Fraction(v["avg_frame_rate"]),
+            fps=frequenza(v),
             sar=sar,
             inizio_contenitore=float(info["format"].get("start_time", 0) or 0),
             colore={k: v[k] for k in ("color_range", "color_space", "color_primaries", "color_transfer") if k in v},
             tempi=tempi or _tempi_frame(percorso, cartella_cache),
-            tracce=tuple(
-                (s["codec_type"], s.get("codec_name", "?"), s.get("tags", {}).get("language", "-"))
-                for s in info["streams"]
-            ),
+            tracce=leggi_tracce(info),
+            da_mkv="matroska" in info["format"]["format_name"],
         )
 
     @property

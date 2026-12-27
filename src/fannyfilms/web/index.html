@@ -15,6 +15,7 @@
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
     </button>
     <span id="dati-film"></span>
+    <button id="apri-esporta" class="principale" title="Salva il film modificato in un file (⌘S)" hidden>Esporta film…</button>
   </header>
 
   <main>
@@ -26,6 +27,7 @@
     <aside>
       <div role="tablist" class="schede" aria-label="Pannelli">
         <button role="tab" id="tab-genera" aria-controls="pan-genera" aria-selected="true">Genera</button>
+        <button role="tab" id="tab-spezzoni" aria-controls="pan-spezzoni" aria-selected="false" tabindex="-1">Spezzoni</button>
         <button role="tab" id="tab-versioni" aria-controls="pan-versioni" aria-selected="false" tabindex="-1">Versioni</button>
         <button role="tab" id="tab-montaggio" aria-controls="pan-montaggio" aria-selected="false" tabindex="-1">Montaggio</button>
       </div>
@@ -83,6 +85,35 @@
         </div>
       </section>
 
+      <section role="tabpanel" id="pan-spezzoni" aria-labelledby="tab-spezzoni" hidden>
+        <div id="raccolta-spezzoni">
+          <button id="importa-spezzoni" class="principale largo">Importa i tuoi video…</button>
+          <p class="tenue">Oppure trascinali qui. Puoi usarne una parte al posto di un pezzo del film.</p>
+          <div id="elenco-spezzoni"></div>
+        </div>
+        <form id="uso-spezzone" hidden>
+          <div class="testa"><strong id="nome-spezzone"></strong><button type="button" id="torna-spezzoni">Indietro</button></div>
+          <video id="vista-spezzone" muted playsinline preload="auto"></video>
+          <label for="inizio-spezzone">Comincia da <output id="testo-inizio"></output></label>
+          <input type="range" id="inizio-spezzone" min="0">
+          <div id="riga-fine" hidden>
+            <label for="fine-spezzone">Finisce a <output id="testo-fine"></output></label>
+            <input type="range" id="fine-spezzone" min="0">
+          </div>
+          <div class="riga">
+            <div class="cresce"><label for="ritmo">Velocità</label><select id="ritmo">
+              <option value="reale">Quella del video</option><option value="adatta">Adattata alla selezione</option></select></div>
+            <div class="cresce"><label for="quadro" title="Riempie tutto: si tagliano i bordi in più. Intera: si vede tutta, con bande nere se le proporzioni sono diverse">Immagine</label><select id="quadro">
+              <option value="riempi">Riempie tutto</option><option value="intero">Intera</option></select></div>
+          </div>
+          <button type="button" id="seleziona-da-qui" title="Seleziona nel film, a partire dal frame corrente, un pezzo lungo quanto il video">Seleziona da qui la stessa durata</button>
+          <div class="piede">
+            <p id="nota-spezzone" class="tenue" role="status"></p>
+            <button id="sostituisci" class="principale">Sostituisci nel film</button>
+          </div>
+        </form>
+      </section>
+
       <section role="tabpanel" id="pan-versioni" aria-labelledby="tab-versioni" hidden>
         <div id="elenco-versioni"></div>
         <p id="speso" class="tenue"></p>
@@ -90,13 +121,7 @@
 
       <section role="tabpanel" id="pan-montaggio" aria-labelledby="tab-montaggio" hidden>
         <div id="elenco-montaggio"></div>
-        <form id="esportazione" hidden>
-          <label for="nome-file">Nome del nuovo film</label>
-          <input id="nome-file" autocomplete="off" spellcheck="false">
-          <label class="spunta" title="Molto più lenta. Serve solo se un lettore ha problemi nei punti di giunzione"><input type="checkbox" id="completa"> Ricodifica tutto il film</label>
-          <button class="principale">Esporta il film</button>
-        </form>
-        <div id="stato-esportazione" role="status"></div>
+        <p id="nota-montaggio" class="tenue" hidden>Le sostituzioni si salvano da sole. Per avere un file da guardare altrove premi «Esporta film».</p>
       </section>
     </aside>
   </main>
@@ -130,11 +155,33 @@
   <dialog id="libreria" aria-labelledby="titolo-libreria">
     <h2 id="titolo-libreria">Film</h2>
     <ul id="elenco"></ul>
+    <p class="tenue">Vanno bene MKV, MP4, MOV, AVI, WebM, TS, MPG, WMV e altri formati. Il file originale non viene mai modificato.</p>
     <footer>
-      <button id="scegli-file">Scegli un altro file…</button>
+      <button id="scegli-file">Importa un altro film…</button>
       <button id="chiudi-libreria">Chiudi</button>
     </footer>
   </dialog>
+
+  <dialog id="esporta" aria-labelledby="titolo-esporta">
+    <h2 id="titolo-esporta">Esporta il film</h2>
+    <form id="esportazione">
+      <p id="riassunto-esporta"></p>
+      <label for="nome-file">Nome del file</label>
+      <div class="con-estensione"><input id="nome-file" autofocus autocomplete="off" spellcheck="false"><span id="estensione" class="tenue"></span></div>
+      <fieldset id="formati"><legend>Formato</legend></fieldset>
+      <label id="etichetta-cartella" for="cambia-cartella">Salva in</label>
+      <div class="cartella"><span id="cartella"></span><button type="button" id="cambia-cartella">Cambia…</button></div>
+      <label class="spunta" id="riga-completa" title="Molto più lenta. Serve solo se un lettore ha problemi nei punti di giunzione"><input type="checkbox" id="completa"> Ricodifica tutto il film</label>
+      <p id="nota-esporta" class="tenue"></p>
+    </form>
+    <div id="stato-esportazione" role="status"></div>
+    <footer>
+      <button id="chiudi-esporta">Chiudi</button>
+      <button id="conferma-esporta" class="principale" form="esportazione">Esporta</button>
+    </footer>
+  </dialog>
+
+  <div id="rilascio" hidden>Lascia qui i video da usare nel film</div>
   <div id="avviso" role="alert" hidden></div>
 </body>
 </html>

@@ -10,6 +10,7 @@ import shutil
 import threading
 from datetime import datetime
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 from . import modelli
@@ -21,6 +22,7 @@ MODI = {
     "estremi": "dal primo all'ultimo frame + prompt",
     "modifica": "modifica dello spezzone esistente + prompt",
 }
+SPEZZONE = "spezzone"  # un video dell'utente al posto di una clip generata
 _scrittura = threading.RLock()
 
 
@@ -49,6 +51,12 @@ def trova(lavoro: Path, nome: str) -> Path:
     if not re.fullmatch(r"[\w.\- ]+", nome) or nome.startswith(".") or not scheda.exists():
         raise ErroreFilm(f"Lavoro '{nome}' non trovato in {lavoro}.")
     return scheda
+
+
+def clip(scheda: Path, s: dict | None = None) -> Path:
+    """Il video da mettere nel film: quello generato, oppure quello importato dall'utente."""
+    s = s or leggi(scheda)
+    return scheda.parent.parent / s["clip"] if s["modo"] == SPEZZONE else scheda.parent / "generato.mp4"
 
 
 # --- preventivo ---------------------------------------------------------------------------------------------------
@@ -100,6 +108,57 @@ def opzioni(film: Film, da: int, a: int, modo: str) -> dict:
         except ErroreFilm as e:
             escluse.append({"etichetta": m.etichetta, "motivo": str(e)})
     return {"opzioni": sorted(adatte, key=lambda v: Decimal(v["costo"])), "escluse": escluse}
+
+
+# --- video dell'utente ----------------------------------------------------------------------------------------------
+
+
+def prepara_spezzone(film: Film, lavoro: Path, dati: dict, nome: str) -> Path:
+    """Una versione fatta con un video dell'utente. Non spende e non ricopia nulla: punta al video importato.
+
+    ritmo="reale": la velocità resta quella del video; se finisce prima della selezione, si sostituisce solo fin lì.
+    ritmo="adatta": la parte scelta viene accelerata o rallentata fino a riempire la selezione."""
+    try:
+        da, a, inizio, fine = (int(dati[k]) for k in ("da", "a", "inizio", "fine"))
+        sigla, ritmo, quadro = str(dati["spezzone"]), dati["ritmo"], dati["quadro"]
+    except (KeyError, TypeError, ValueError):
+        raise ErroreFilm("Richiesta incompleta.") from None
+    file = lavoro / "spezzoni" / sigla / "indice.json"
+    if not re.fullmatch(r"[0-9a-f]{16}", sigla) or not file.exists():
+        raise ErroreFilm("Questo spezzone non c'è più: importalo di nuovo.")
+    if ritmo not in ("reale", "adatta") or quadro not in ("riempi", "intero"):
+        raise ErroreFilm("Richiesta non valida.")
+    film.controlla_intervallo(da, a)
+    d = json.loads(file.read_text())
+    if not 0 <= inizio <= fine < d["frame"]:
+        raise ErroreFilm(f"I frame dello spezzone vanno da 0 a {d['frame'] - 1}.")
+    if ritmo == "reale":
+        rapporto = _rapporto(Fraction(*d["fps"]), film.fps)
+        a = min(a, da + max(1, math.floor((fine - inizio + 1) / rapporto + 0.01)) - 1)
+        fine = min(fine, inizio + math.ceil((a - da) * rapporto))
+        fine = min(d["frame"] - 1, max(fine, inizio + 1))  # sotto i due frame non è un video
+    elif fine == inizio or a == da:
+        raise ErroreFilm("Per adattare la durata servono almeno due frame, sia nello spezzone sia nella selezione.")
+    film.controlla_regolare(da, a)
+    r = riquadro(film, lavoro) if quadro == "riempi" else Riquadro(film.larghezza, film.altezza, 0, 0)
+    serve, libero = (a - da + 1) * r.w * r.h * 3, shutil.disk_usage(lavoro).free
+    if serve > libero:
+        raise ErroreFilm(f"Per un pezzo così lungo servono {serve / 1e9:.0f} GB liberi, ne restano {libero / 1e9:.0f}.")
+    (lavoro / nome).mkdir()
+    scheda = lavoro / nome / "lavoro.json"
+    scrivi(scheda, {
+        "film": str(film.percorso), "da": da, "a": a, "modo": SPEZZONE, "prompt": d["nome"], "spezzone": sigla,
+        "clip": str(Path(d["percorso"]).relative_to(lavoro)), "inizio": inizio, "fine": fine, "ritmo": ritmo,
+        "quadro": quadro, "riquadro": [r.w, r.h, r.x, r.y], "stato": "completed", "creato": _adesso(),
+        # Un video scelto dall'utente si mette com'è: le correzioni si accendono a richiesta.
+        "ritocchi": {"colore": 0, "grana": "nessuna"}})
+    return scheda
+
+
+def _rapporto(clip: Fraction, film: Fraction) -> float:
+    """Frame del video per ogni frame del film. 24 contro 23,976 vale uno a uno, come in adatta()."""
+    r = float(clip / film)
+    return 1.0 if abs(r - 1) < 0.005 else r
 
 
 # --- dalla scheda alla clip -----------------------------------------------------------------------------------------
@@ -173,7 +232,7 @@ def prepara_definitiva(scheda: Path) -> tuple[Path, Decimal]:
 
 
 def ha_definitiva(s: dict) -> bool:
-    return s["modello"] == "kling45" and s["risoluzione"] == "480p" and s["stato"] == "completed"
+    return s.get("modello") == "kling45" and s["risoluzione"] == "480p" and s["stato"] == "completed"
 
 
 def genera(schede: list[Path], api, tetto: Decimal) -> list[dict]:

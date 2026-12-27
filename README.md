@@ -1,7 +1,7 @@
 # FannyFilms
 
-Sostituisce un pezzo di un film MKV con una clip generata da Higgsfield. L'originale non viene mai modificato:
-tutto finisce nella cartella `lavoro/`.
+Sostituisce un pezzo di un film con una clip generata da Higgsfield o con un proprio video. L'originale non viene mai
+modificato: tutto finisce nella cartella `lavoro/`.
 
 Servono `ffmpeg` e `uv`. Per generare servono anche le credenziali: copia `.env.example` in `.env` e compila le due righe.
 
@@ -13,11 +13,40 @@ sceglie di generare (i frame o lo spezzone selezionati e la descrizione, verso H
 1. **Scegli il pezzo.** Si importa il film una volta sola e si selezionano i frame sulla timeline.
 2. **Genera.** Tre punti di partenza: il primo frame, il primo e l'ultimo, oppure lo spezzone da modificare. Il pulsante
    riporta il costo totale; se al momento dell'invio il prezzo è salito, non parte nulla. Fino a quattro versioni per volta.
+   Oppure usa **un tuo video**, dalla scheda *Spezzoni*: non costa nulla e non esce dal computer.
 3. **Confronta.** Originale e versioni in sincrono; un clic (o i tasti `1`-`9`, `0` per tutte) ne ingrandisce una.
 4. **Usa nel film.** La sostituzione compare nel player e in verde sulla timeline; `M` alterna film e montaggio.
-5. **Esporta.** Il nuovo MKV finisce in `lavoro/esportati/`, con tutte le tracce, i sottotitoli e i capitoli originali.
+5. **Esporta.** Il pulsante *Esporta film…* in alto a destra (o `⌘S`) salva il film intero in un file nuovo: si scelgono
+   nome, formato e cartella. Le sostituzioni invece si salvano da sole, e si ritrovano riaprendo l'app.
 
 Le versioni eliminate vanno in `lavoro/cestino/`, perché sono state pagate.
+
+### Formati
+
+**In entrata** vanno bene MKV, MP4, MOV, AVI, WebM, TS, M2TS, MPG, WMV, FLV e gli altri che ffmpeg sa leggere. Quando
+serve, all'importazione si prepara una copia adatta in `lavoro/materiale/` e l'app lo dice: succede con video interlacciati, HDR
+(diventano SDR), a frequenza variabile, ruotati o in codec vecchi. In quel caso anche l'esportazione parte dalla copia.
+
+**In uscita**:
+
+| Formato | Video | Audio e sottotitoli |
+|---|---|---|
+| MKV | come l'originale | tutto, com'è |
+| MP4 | come l'originale; si apre con QuickTime, telefoni e TV | gli audio che l'MP4 non accetta diventano AAC |
+| MP4 H.264 | tutto ricodificato, per dispositivi vecchi | AAC, al massimo 5.1 |
+| MOV ProRes 422 | tutto ricodificato, per i programmi di montaggio; file molto grande | audio non compresso |
+
+Negli ultimi tre i sottotitoli di testo restano, quelli a immagini (come i PGS dei Blu-ray) no: la finestra elenca cosa resta fuori.
+
+### I tuoi video
+
+Nella scheda *Spezzoni* si importano uno o più video, anche trascinandoli sulla finestra. Di ognuno si sceglie da dove comincia e:
+
+- la **velocità**: quella del video (se finisce prima della selezione, il resto del film non cambia), oppure adattata alla
+  durata della selezione;
+- l'**immagine**: riempie l'inquadratura tagliando i bordi in più, oppure intera, con bande nere se le proporzioni sono diverse.
+
+L'app ne tiene una copia: il file originale si può spostare. Poi lo spezzone è una versione come le altre, con confronto e rifiniture.
 
 ### Selezione
 
@@ -49,7 +78,7 @@ Ogni versione ha le sue, si cambiano quando si vuole e non costano nulla: antepr
 
 ### Esportazione
 
-Quella normale ricodifica solo dal keyframe prima a quello dopo ogni sostituzione e copia tutto il resto senza toccarlo.
+Quella normale (MKV e MP4) ricodifica solo dal keyframe prima a quello dopo ogni sostituzione e copia tutto il resto senza toccarlo.
 Alla fine confronta i dati compressi, uguali byte per byte fuori da quei tratti, e l'immagine attorno alle giunzioni; il file
 prende il nome definitivo solo se il controllo riesce. Su un film di quasi tre ore con tre sostituzioni: circa 40 secondi.
 
@@ -75,9 +104,10 @@ Con `--modello` si sceglie il modello: `wan3` (predefinito, il più economico, d
 `omni` (predefinito, il più economico, 3–10 s), `happywan` o `happywanprime` (da 4 s) per `modifica`. `definitiva` vale solo per le bozze `kling45`.
 `--da` e `--a` accettano numeri di frame o tempi, estremi compresi.
 
-`inserisci` ricodifica tutto il video: per un film intero conviene esportare dall'app.
+`inserisci` ricodifica tutto il video: per un film intero conviene esportare dall'app. I comandi lavorano sul file così com'è,
+senza la conversione che l'app fa all'importazione: vogliono film SDR, progressivi e a frequenza costante nel tratto sostituito.
 
-Limiti attuali: solo SDR, progressivo, a frequenza costante nel tratto sostituito; al massimo 45 secondi per sostituzione.
-L'audio resta quello del film.
+Limiti attuali: l'audio resta sempre quello del film, anche dove si mette un proprio video; una clip generata copre al
+massimo 45 secondi (un proprio video quanto si vuole); si esporta in SDR.
 
 Test (non usano la rete né il credito): `uv run pytest -n auto`

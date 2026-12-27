@@ -145,14 +145,14 @@ def _inserisci(a, lavoro):
     film, toppe = Film.apri(dati[0]["film"], lavoro / "cache"), []
     for scheda, d in zip(schede, dati):
         cartella = scheda.parent
-        clip = cartella / "generato.mp4"
+        clip = lavori.clip(scheda, d)
         if not clip.exists():
             raise ErroreFilm(f"'{cartella.name}' non ha ancora una clip generata.")
         toppa, m = prepara_toppa(scheda, film, cartella / "toppa.mkv")
         toppe.append(toppa)
         relazione = {k: str(v) if k == "fps" else v for k, v in m.items()}
         for nome, quale in (("primo", 0), ("ultimo", m["frame"] - 1)):
-            if nome == "ultimo" and d["modo"] == "inizio":
+            if nome == "ultimo" and d["modo"] == "inizio" or d["modo"] == lavori.SPEZZONE:
                 continue
             relazione[f"aderenza_{nome}_frame"] = confronta_immagini(
                 cartella / f"{nome}.png", frame_della_clip(clip, m, quale, cartella / f"generato-{nome}.png"))

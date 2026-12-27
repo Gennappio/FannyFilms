@@ -14,7 +14,7 @@ import numpy as np
 from .ff import ErroreFilm, Seguito, ffmpeg
 from .film import Film
 from .montaggio import (Toppa, accorpa, codifica_video, contenitore_ok, controlla_contenitore, controlla_toppe,
-                        filtri_toppe)
+                        etichette_uscita, filtri_toppe)
 
 CODEC = {"hevc": {"parametri": {32, 33, 34}, "chiavi": {16, 17, 18, 19, 20, 21}},
          "h264": {"parametri": {7, 8}, "chiavi": {5}}}  # in H.264 si può ripartire solo da un vero IDR
@@ -125,6 +125,7 @@ def _ricodifica(film: Film, toppe: list[Toppa], t: Tratto, uscita: Path, seguito
     ingressi, filtri, fine = filtri_toppe(film, dentro, partenza)
     seguito.ffmpeg("-ss", f"{partenza:.6f}", "-i", film.percorso, *ingressi, "-filter_complex", ";".join(filtri),
                    "-map", fine, "-map_chapters", -1, "-frames:v", t.e - t.s, *codifica_video(film, 0, gop_chiusi=True),
+                   *etichette_uscita(film),
                    "-fps_mode", "passthrough", "-enc_time_base", "demux", uscita, frame=t.e - t.s, da=da, a=a)
 
 
@@ -137,9 +138,15 @@ def _pacchetti_nuovi(film: Film, file: Path, t: Tratto) -> list[tuple[int, bool,
     if len(nuovi) != t.e - t.s:
         raise NonPossibile(f"Il tratto ricodificato ha {len(nuovi)} frame invece di {t.e - t.s}.")
     posto = {x: n for n, x in enumerate(sorted(p for p, _, _ in nuovi))}
-    esito = [[t.s + posto[p], k, d] for p, k, d in nuovi]
-    esito[0][2] = intestazione + esito[0][2]
-    return [tuple(x) for x in esito]
+    return [(t.s + posto[p], k, _con_intestazione(film.codec, d, intestazione) if k else d) for p, k, d in nuovi]
+
+
+def _con_intestazione(codec: str, dati: bytes, intestazione: bytes) -> bytes:
+    """Il pezzo ricodificato ha parametri diversi dal resto. Chi salta da un punto all'altro del film riparte da un
+    keyframe qualsiasi: ognuno deve quindi portare i propri, altrimenti il lettore userebbe gli ultimi incontrati."""
+    if any(_tipo(codec, u) in CODEC[codec]["parametri"] for u in _unita(dati)):
+        return dati
+    return intestazione + dati
 
 
 def inserisci_veloce(film: Film, toppe: list[Toppa], uscita: Path, cartella: Path, seguito: Seguito | None = None,
@@ -188,8 +195,8 @@ def inserisci_veloce(film: Film, toppe: list[Toppa], uscita: Path, cartella: Pat
                 dati = bytes(p)
                 if q in ripartenze:
                     dati = _rientro(film.codec, dati)
-                    if not any(_tipo(film.codec, u) in CODEC[film.codec]["parametri"] for u in _unita(dati)):
-                        dati = intestazione + dati
+                if p.is_keyframe or q in ripartenze:
+                    dati = _con_intestazione(film.codec, dati, intestazione)
                 scrivi(posto[p.pts], p.is_keyframe, dati)
             if q % 2000 == 0:
                 seguito.controlla()
@@ -222,14 +229,14 @@ def _rientro(codec: str, dati: bytes) -> bytes:
 
 
 def verifica_veloce(film: Film, nuovo: Film, toppe: list[Toppa], tratti: list[Tratto], cartella: Path,
-                    seguito: Seguito | None = None, da=0.0) -> dict:
+                    seguito: Seguito | None = None, da=0.0, a=1.0) -> dict:
     """Fuori dai tratti ricodificati i dati compressi devono essere gli stessi, byte per byte. Dentro, e per due
     secondi attorno, si decodifica e si confronta l'immagine: è lì che una giunzione sbagliata si vedrebbe."""
     seguito = seguito or Seguito()
     esito = controlla_contenitore(film, nuovo)
-    seguito.avanzamento = da + (1 - da) * 0.3
+    seguito.avanzamento = da + (a - da) * 0.3
     esito["pacchetti_diversi_fuori"] = _pacchetti_diversi(film, nuovo, tratti, seguito)
-    seguito.avanzamento = da + (1 - da) * 0.6
+    seguito.avanzamento = da + (a - da) * 0.6
     ricodificati, toccati = np.zeros(len(film.tempi), bool), np.zeros(len(film.tempi), bool)
     for t in tratti:
         ricodificati[t.s: t.e] = True
@@ -238,16 +245,16 @@ def verifica_veloce(film: Film, nuovo: Film, toppe: list[Toppa], tratti: list[Tr
     fuori, dentro, margine = [], [], round(2 * float(film.fps))
     for t in tratti:
         seguito.controlla()
-        a, b = max(0, t.s - margine), min(len(film.tempi), t.e + margine)
-        valori = _confronta_tratto(film, nuovo, a, b, cartella)
-        fuori += list(valori[~toccati[a:b]])
-        dentro += list(valori[toccati[a:b]])
+        x, y = max(0, t.s - margine), min(len(film.tempi), t.e + margine)
+        valori = _confronta_tratto(film, nuovo, x, y, cartella)
+        fuori += list(valori[~toccati[x:y]])
+        dentro += list(valori[toccati[x:y]])
     esito["frame_ricodificati"] = int(ricodificati.sum())
     esito["somiglianza_minima_fuori"] = round(float(min(fuori)), 4) if fuori else None
     esito["somiglianza_media_dentro"] = round(float(np.mean(dentro)), 4)
     esito["ok"] = (contenitore_ok(esito) and esito["pacchetti_diversi_fuori"] == 0
                    and (esito["somiglianza_minima_fuori"] or 1) > 0.95)
-    seguito.avanzamento = 1.0
+    seguito.avanzamento = a
     return esito
 
 
@@ -272,8 +279,8 @@ def _pacchetti_diversi(film: Film, nuovo: Film, tratti: list[Tratto], seguito: S
     for x, y in zip_longest(originali(film, 0.0), originali(nuovo, scarto)):
         if x is None or y is None or abs(x[0] - y[0]) > 0.0021:
             diversi += 1
-        # Al rientro nell'originale cambia il tipo di keyframe, e può esserci in testa l'intestazione aggiunta.
-        elif x[1] != y[1] and not y[1].endswith(_rientro(film.codec, x[1])):
+        # I keyframe possono avere in testa l'intestazione aggiunta; al rientro nell'originale ne cambia anche il tipo.
+        elif x[1] != y[1] and not y[1].endswith((x[1], _rientro(film.codec, x[1]))):
             diversi += 1
     return diversi
 
@@ -281,7 +288,7 @@ def _pacchetti_diversi(film: Film, nuovo: Film, tratti: list[Tratto], seguito: S
 def _confronta_tratto(film: Film, nuovo: Film, a: int, b: int, cartella: Path) -> np.ndarray:
     file, n = cartella / "tratto.txt", b - a
     ffmpeg("-xerror", "-ss", f"{film.seek(a):.6f}", "-i", film.percorso, "-ss", f"{nuovo.seek(a):.6f}", "-i", nuovo.percorso,
-           "-lavfi", f"[0:V:0]trim=end_frame={n},setpts=N[x];[1:V:0]trim=end_frame={n},setpts=N[y];"
+           "-lavfi", f"[0:V:0]trim=end_frame={n},settb=1/1000,setpts=N[x];[1:V:0]trim=end_frame={n},settb=1/1000,setpts=N[y];"
                      f"[x][y]ssim=stats_file={file.name}", "-f", "null", "-", cartella=cartella)
     valori = np.array([float(r.split("All:")[1].split()[0]) for r in file.read_text().splitlines()])
     if len(valori) != n:

@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 import pytest
-from conftest import A as ALT, AREA_H, BANDA, L, N, codifica, decodifica, leggi
+from conftest import A as ALT, BANDA, L, N, codifica, decodifica, leggi
 from PIL import Image
 from starlette.testclient import TestClient
 
@@ -109,9 +109,9 @@ def test_api(mkv, tmp_path, client):
 def test_finestra_di_scelta(client, monkeypatch):
     esito = lambda *a: lambda *_, **__: subprocess.CompletedProcess([], *a)  # noqa: E731
     monkeypatch.setattr("fannyfilms.server.subprocess.run", esito(0, "/film/a b.mkv\n", ""))
-    assert client.post("/api/scegli").json() == {"percorso": "/film/a b.mkv"}
+    assert client.post("/api/scegli").json() == {"percorsi": ["/film/a b.mkv"]}
     monkeypatch.setattr("fannyfilms.server.subprocess.run", esito(1, "", "User canceled. (-128)"))
-    assert client.post("/api/scegli").json() == {"percorso": None}
+    assert client.post("/api/scegli").json() == {"percorsi": []}
     monkeypatch.setattr("fannyfilms.server.subprocess.run", esito(1, "", "non autorizzato (-1743)"))
     assert "-1743" in client.post("/api/scegli").json()["errore"]
 

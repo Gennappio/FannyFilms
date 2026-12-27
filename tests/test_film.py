@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from conftest import A, AREA_H, BANDA, L, N, decodifica, leggi
+from conftest import AREA_H, BANDA, L, N, decodifica, leggi
 from PIL import Image
 
 from fannyfilms.ff import ErroreFilm, ffprobe_json

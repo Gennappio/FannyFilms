@@ -2,7 +2,6 @@
 
 import json
 
-import numpy as np
 import pytest
 from conftest import A as ALT, AREA_H, BANDA, L, N, decodifica, leggi
 from finto_higgsfield import Finto, video_di_prova

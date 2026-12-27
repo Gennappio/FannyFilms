@@ -1,8 +1,10 @@
-import { $, api, avvisa, el, invia, migliaia } from "/web/comune.js";
+import { $, api, avvisa, durata, el, invia, migliaia } from "/web/comune.js";
 import { Confronto } from "/web/confronto.js";
+import { Esporta } from "/web/esporta.js";
 import { Innesti } from "/web/innesti.js";
 import { Lettore } from "/web/lettore.js";
 import { Pannello } from "/web/pannello.js";
+import { Spezzoni } from "/web/spezzoni.js";
 import { Timeline } from "/web/timeline.js";
 
 let film = null, selezione = null, attesaImmagini = null;
@@ -60,8 +62,10 @@ const timeline = new Timeline($("striscia"), $("panoramica"), {
 });
 
 const pannello = new Pannello({
-  tempo, durata, confronta,
-  cambiato: ({ montaggio, versioni }) => {
+  tempo, confronta,
+  riusaSpezzone: (v) => spezzoni.riusa(v),
+  cambiato: ({ montaggio, versioni, esportazione }) => {
+    esporta.segui(montaggio.length, esportazione);
     const usate = versioni.filter((v) => montaggio.includes(v.nome) && v.marca).map((v) => ({ da: v.da, a: v.a, src: pannello.src(v) }));
     innesti.carica(film, usate);
     timeline.innesta(usate);
@@ -77,6 +81,13 @@ const pannello = new Pannello({
     lettore.riproduci(a, b);
   },
   seleziona: (s, vai) => { if (confronto.aperto) chiudiConfronto(); seleziona(s); if (vai) { timeline.inquadra(s.a, s.b); salta(s.a); } },
+});
+
+const esporta = new Esporta({ aggiorna: () => pannello.aggiorna() });
+const spezzoni = new Spezzoni({
+  tempo, film: () => film, frame: () => motore().frame, scheda: (nome) => pannello.scheda(nome),
+  seleziona: (s, vai) => { if (confronto.aperto) chiudiConfronto(); seleziona(s); if (vai) timeline.inquadra(s.a, s.b); },
+  creata: async ({ tolte }) => { pannello.annunciaTolte(tolte); await pannello.aggiorna(); mostraMontaggio(true); pannello.scheda("versioni"); },
 });
 
 function salta(n) { // da tastiera e pulsanti: la timeline segue il frame
@@ -111,6 +122,7 @@ function seleziona(nuova) {
   selezione = nuova;
   timeline.seleziona(nuova);
   pannello.seleziona(nuova);
+  spezzoni.seleziona(nuova);
   if (lettore.ciclo && nuova) lettore.ciclo = nuova;
   $("selezione-vuota").hidden = !!nuova;
   $("selezione-piena").hidden = !nuova;
@@ -181,11 +193,13 @@ async function apri(id) {
   let prima = {};
   try { prima = JSON.parse(localStorage.getItem(id)) ?? {}; } catch { /* stato illeggibile: si riparte da zero */ }
   $("nome-film").textContent = document.title = film.nome;
-  $("dati-film").textContent = `${tempo(film.frame, 0)}, ${film.larghezza}×${film.altezza}, ${(film.fps[0] / film.fps[1]).toLocaleString("it", { maximumFractionDigits: 3 })} fps`;
+  $("dati-film").textContent = `${tempo(film.frame, 0)}, ${film.larghezza}×${film.altezza}, ${(film.fps[0] / film.fps[1]).toLocaleString("it", { maximumFractionDigits: 3 })} fps${film.convertito ? ", copia convertita" : ""}`;
+  $("dati-film").title = film.convertito ? `Il file originale ${film.convertito}: lavori su una copia adatta, l'originale non è cambiato.` : "";
   document.documentElement.style.setProperty("--proporzioni", film.proporzioni);
   for (const lato of ["a", "b"]) { delete $(`immagine-${lato}`).dataset.frame; $(`immagine-${lato}`).removeAttribute("src"); }
   timeline.carica(film, `/api/film/${id}`, prima);
   lettore.carica(film, copia(id));
+  esporta.carica(film);
   pannello.carica(film);
   const s = prima.selezione;
   seleziona(s && s.a >= 0 && s.b < film.frame && s.a <= s.b ? s : null);
@@ -217,11 +231,6 @@ function voce(f) {
   return li;
 }
 
-function durata(s) {
-  const m = Math.floor(s / 60);
-  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : m ? `${m} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`;
-}
-
 async function importa(percorso, li) {
   const { id } = await invia("/api/importazioni", { percorso });
   await segui(id, li);
@@ -248,14 +257,14 @@ async function segui(id, li) {
     }
     if (s.avanzamento) barra.value = s.avanzamento;
     const mancano = s.avanzamento > 0.03 ? ((Date.now() - via) / 1000) * (1 / s.avanzamento - 1) : null;
-    testo.textContent = `${Math.round(s.avanzamento * 100)}%` + (mancano ? `, ancora circa ${durata(mancano)}` : "");
+    testo.textContent = (s.fase ? `${s.fase}. ` : "") + `${Math.round(s.avanzamento * 100)}%` + (mancano ? `, ancora circa ${durata(mancano)}` : "");
     await new Promise((ok) => setTimeout(ok, 500));
   }
 }
 
 $("scegli-file").onclick = async () => {
   try {
-    const { percorso } = await invia("/api/scegli");
+    const { percorsi: [percorso] } = await invia("/api/scegli", { cosa: "film" });
     if (!percorso) return;
     const li = voce({ nome: percorso.split("/").pop(), percorso, importato: false });
     $("elenco").prepend(li);
@@ -286,7 +295,8 @@ const tasti = {
   ArrowUp: "stacco-prima", ArrowDown: "stacco-dopo", "+": "zoom-piu", "=": "zoom-piu", "-": "zoom-meno",
 };
 document.addEventListener("keydown", (e) => {
-  if (!film || $("libreria").open || e.target.matches("input, textarea, select") || e.metaKey || e.ctrlKey) return;
+  if (e.key.toLowerCase() === "s" && (e.metaKey || e.ctrlKey) && film) { e.preventDefault(); return esporta.apri(); }
+  if (!film || document.querySelector("dialog[open]") || e.target.matches("input, textarea, select") || e.metaKey || e.ctrlKey) return;
   const secondo = Math.round(film.fps[0] / film.fps[1]);
   const passi = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
   if (passi) salta(motore().frame + passi * (e.shiftKey ? secondo : 1));

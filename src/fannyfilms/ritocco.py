@@ -14,7 +14,7 @@ import numpy as np
 from . import lavori
 from .ff import ErroreFilm, ffprobe_json
 from .film import Film, Riquadro
-from .montaggio import Toppa, adatta
+from .montaggio import Pezzo, Toppa, adatta
 
 BASE = {"colore": 100, "grana": "film", "movimento": "netto", "sfuma_inizio": 0, "sfuma_fine": 0}
 GRANA = {"nessuna": 0.0, "leggera": 1.2, "marcata": 2.8}  # deviazione standard; "film" si misura
@@ -37,15 +37,22 @@ def normalizza(dati: dict | None, frame: int) -> dict:
 
 
 def prepara_toppa(scheda: Path, film: Film, uscita: Path) -> tuple[Toppa, dict]:
-    """Dalla clip generata alla toppa rifinita, come entrerà nel film. Anteprima ed esportazione passano da qui."""
+    """Dalla clip alla toppa rifinita, come entrerà nel film. Anteprima ed esportazione passano da qui."""
     s = lavori.leggi(scheda)
-    r = normalizza(s.get("ritocchi"), s["a"] - s["da"] + 1)
+    r, clip = normalizza(s.get("ritocchi"), s["a"] - s["da"] + 1), lavori.clip(scheda, s)
+    pezzo, agli_estremi = None, s["modo"] != "inizio"
+    if s["modo"] == lavori.SPEZZONE:
+        pezzo = Pezzo(Film.apri(clip, scheda.parent.parent / "cache"), s["inizio"], s["fine"], s["quadro"] == "intero")
+        agli_estremi = s["ritmo"] == "adatta"
     grezza = uscita.with_suffix(".grezza.mkv")
     try:
-        toppa, m = adatta(scheda.parent / "generato.mp4", film, s["da"], s["a"], Riquadro(*s["riquadro"]), grezza,
-                          agli_estremi=s["modo"] != "inizio", fluido=r["movimento"] == "fluido")
+        toppa, m = adatta(clip, film, s["da"], s["a"], Riquadro(*s["riquadro"]), grezza, agli_estremi=agli_estremi,
+                          fluido=r["movimento"] == "fluido", pezzo=pezzo)
         m["ritocchi"] = r
-        m |= ritocca(film, toppa, uscita, s["modo"], r)
+        if r["colore"] or r["grana"] != "nessuna" or r["sfuma_inizio"] or r["sfuma_fine"]:
+            m |= ritocca(film, toppa, uscita, s["modo"], r)
+        else:
+            grezza.replace(uscita)
     finally:
         grezza.unlink(missing_ok=True)
     return Toppa(toppa.a, toppa.b, uscita, toppa.riquadro), m
@@ -147,7 +154,7 @@ def curva_colore(clip: dict, film: dict, frame: int, modo: str) -> list[tuple[in
     Misurato sulle clip vere: i frame agganciati (il primo, e l'ultimo in 'estremi') escono più scuri di circa due
     livelli, e quelli subito dopo no. Per questo i primi hanno ciascuno la propria correzione.
     """
-    if modo == "modifica":
+    if modo in ("modifica", lavori.SPEZZONE):
         tutta = _correzione([(clip[k], film[k]) for k in clip])
         return [] if tutta is None else [(0, tutta)]
     nodi = []
@@ -223,7 +230,7 @@ def _grana_da_aggiungere(clip: list[np.ndarray], film: list[np.ndarray]) -> np.n
 def ritocca(film: Film, toppa: Toppa, uscita: Path, modo: str, r: dict) -> dict:
     """Scrive in 'uscita' la toppa rifinita, senza perdita. Restituisce quello che ha misurato."""
     n, forma = toppa.b - toppa.a + 1, Fotogrammi(film, toppa.riquadro)
-    if modo == "modifica":
+    if modo in ("modifica", lavori.SPEZZONE):
         campioni = sorted({round(k) for k in np.linspace(0, n - 1, min(n, 10))})
     else:
         campioni = _campioni_bordo(n, modo)
