@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FannyFilms</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/web/stile.css">
+  <script type="module" src="/web/app.js"></script>
+</head>
+<body>
+  <header>
+    <button id="apri-libreria" class="titolo" title="Cambia film o importane un altro">
+      <span id="nome-film">Scegli un film</span>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+    </button>
+    <span id="dati-film"></span>
+  </header>
+
+  <main>
+    <section id="schermo" aria-label="Film">
+      <video id="video" playsinline preload="auto"></video>
+      <div id="confronto" hidden></div>
+    </section>
+
+    <aside>
+      <div role="tablist" class="schede" aria-label="Pannelli">
+        <button role="tab" id="tab-genera" aria-controls="pan-genera" aria-selected="true">Genera</button>
+        <button role="tab" id="tab-versioni" aria-controls="pan-versioni" aria-selected="false" tabindex="-1">Versioni</button>
+        <button role="tab" id="tab-montaggio" aria-controls="pan-montaggio" aria-selected="false" tabindex="-1">Montaggio</button>
+      </div>
+
+      <section role="tabpanel" id="pan-genera" aria-labelledby="tab-genera">
+        <div id="selezione-vuota">
+          <p>Trascina sulla timeline per scegliere il pezzo da cambiare.</p>
+          <dl>
+            <div><dt><kbd>I</kbd> <kbd>O</kbd></dt><dd>inizio e fine dal frame corrente</dd></div>
+            <div><dt>doppio clic</dt><dd>inquadratura intera</dd></div>
+            <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>un frame; con <kbd>⇧</kbd> un secondo</dd></div>
+            <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>stacco precedente, successivo</dd></div>
+          </dl>
+        </div>
+        <div id="selezione-piena" hidden>
+          <div class="fotogrammi">
+            <figure>
+              <button id="vai-a" title="Vai al primo frame"><img id="immagine-a" alt="Primo frame della selezione"></button>
+              <figcaption><label for="campo-a">Dal frame</label><input id="campo-a" inputmode="numeric" autocomplete="off"><span id="tempo-a"></span></figcaption>
+            </figure>
+            <figure>
+              <button id="vai-b" title="Vai all'ultimo frame"><img id="immagine-b" alt="Ultimo frame della selezione"></button>
+              <figcaption><label for="campo-b">Al frame</label><input id="campo-b" inputmode="numeric" autocomplete="off"><span id="tempo-b"></span></figcaption>
+            </figure>
+          </div>
+          <div class="misure"><p id="durata"></p><p id="nota-stacchi" class="tenue"></p></div>
+          <div class="azioni">
+            <button id="riproduci-selezione">Riproduci</button>
+            <button id="inquadra-selezione" title="Tasto Z">Ingrandisci</button>
+            <button id="cancella-selezione" title="Tasto Esc">Annulla selezione</button>
+          </div>
+
+          <form id="modulo">
+            <fieldset aria-describedby="nota-modo">
+              <legend>Punto di partenza</legend>
+              <div class="modi">
+                <label><input type="radio" name="modo" value="inizio" checked><span>Primo frame</span></label>
+                <label><input type="radio" name="modo" value="estremi"><span>Primo e ultimo</span></label>
+                <label><input type="radio" name="modo" value="modifica"><span>Lo spezzone</span></label>
+              </div>
+              <p id="nota-modo" class="tenue"></p>
+            </fieldset>
+            <label for="prompt">Descrizione</label>
+            <textarea id="prompt" rows="3" placeholder="Cosa deve succedere nella scena"></textarea>
+            <div class="riga">
+              <div class="cresce"><label for="modello">Modello</label><select id="modello"></select></div>
+              <div><label for="quante">Versioni</label><select id="quante"><option>1</option><option>2</option><option>3</option><option>4</option></select></div>
+            </div>
+            <p id="nota-modello" class="tenue"></p>
+            <div class="piede">
+              <button id="genera" class="principale" disabled>Genera</button>
+              <p id="nota-genera" class="tenue"></p>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section role="tabpanel" id="pan-versioni" aria-labelledby="tab-versioni" hidden>
+        <div id="elenco-versioni"></div>
+        <p id="speso" class="tenue"></p>
+      </section>
+
+      <section role="tabpanel" id="pan-montaggio" aria-labelledby="tab-montaggio" hidden>
+        <div id="elenco-montaggio"></div>
+        <form id="esportazione" hidden>
+          <label for="nome-file">Nome del nuovo film</label>
+          <input id="nome-file" autocomplete="off" spellcheck="false">
+          <label class="spunta" title="Molto più lenta. Serve solo se un lettore ha problemi nei punti di giunzione"><input type="checkbox" id="completa"> Ricodifica tutto il film</label>
+          <button class="principale">Esporta il film</button>
+        </form>
+        <div id="stato-esportazione" role="status"></div>
+      </section>
+    </aside>
+  </main>
+
+  <div id="trasporto">
+    <div class="posizione"><output id="tempo">0:00.00</output><span id="numero"></span></div>
+    <div class="comandi">
+      <button id="stacco-prima" title="Stacco precedente (↑)" aria-label="Stacco precedente"><svg viewBox="0 0 16 16"><path d="M3 3v10M13 3L6 8l7 5z"/></svg></button>
+      <button id="frame-prima" title="Un frame indietro (←)" aria-label="Un frame indietro"><svg viewBox="0 0 16 16"><path d="M10 3L5 8l5 5"/></svg></button>
+      <button id="play" title="Riproduci o ferma (Spazio)" aria-label="Riproduci"><svg viewBox="0 0 16 16"><path class="p" d="M4 2.5v11l9-5.5z"/><path class="f" d="M4.5 3v10M11.5 3v10"/></svg></button>
+      <button id="frame-dopo" title="Un frame avanti (→)" aria-label="Un frame avanti"><svg viewBox="0 0 16 16"><path d="M6 3l5 5-5 5"/></svg></button>
+      <button id="stacco-dopo" title="Stacco successivo (↓)" aria-label="Stacco successivo"><svg viewBox="0 0 16 16"><path d="M13 3v10M3 3l7 5-7 5z"/></svg></button>
+      <span class="divisore"></span>
+      <button id="segna-a" title="Inizio della selezione (I)">Inizio</button>
+      <button id="segna-b" title="Fine della selezione (O)">Fine</button>
+      <button id="inquadratura" title="Seleziona l'inquadratura corrente (X)">Inquadratura</button>
+      <button id="mostra-montaggio" title="Mostra le sostituzioni oppure il film originale (M)" aria-pressed="true" hidden>Montaggio</button>
+    </div>
+    <div class="zoom">
+      <button id="zoom-meno" title="Riduci (−)" aria-label="Riduci la timeline"><svg viewBox="0 0 16 16"><path d="M3 8h10"/></svg></button>
+      <output id="zoom-testo"></output>
+      <button id="zoom-piu" title="Ingrandisci (+)" aria-label="Ingrandisci la timeline"><svg viewBox="0 0 16 16"><path d="M3 8h10M8 3v10"/></svg></button>
+    </div>
+  </div>
+
+  <div id="timeline">
+    <canvas id="panoramica" aria-hidden="true"></canvas>
+    <canvas id="striscia" tabindex="0" role="slider" aria-label="Timeline" aria-valuemin="0"></canvas>
+  </div>
+
+  <dialog id="libreria" aria-labelledby="titolo-libreria">
+    <h2 id="titolo-libreria">Film</h2>
+    <ul id="elenco"></ul>
+    <footer>
+      <button id="scegli-file">Scegli un altro file…</button>
+      <button id="chiudi-libreria">Chiudi</button>
+    </footer>
+  </dialog>
+  <div id="avviso" role="alert" hidden></div>
+</body>
+</html>

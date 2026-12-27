@@ -1,0 +1,30 @@
+[project]
+name = "fannyfilms"
+version = "0.1.0"
+description = "Sostituire pezzi di film con clip generate"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "av>=19.1.0",
+    "httpx>=0.29.0",
+    "numpy>=2.5.5",
+    "pillow>=13.0.0",
+    "starlette>=1.11.2",
+    "uvicorn>=0.58.0",
+]
+
+[project.scripts]
+fannyfilms = "fannyfilms.cli:avvia"
+
+[build-system]
+requires = ["uv_build>=0.11.8,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.9.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
